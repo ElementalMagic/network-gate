@@ -1,0 +1,492 @@
+// Package policy decides whether an outgoing connection may proceed: it
+// matches the destination (and the program making it) against the configured
+// rules and, for "check" rules, verifies the country the destination would
+// see us coming from.
+package policy
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"netgate/internal/config"
+	"netgate/internal/dnsmap"
+	"netgate/internal/egress"
+	"netgate/internal/eventlog"
+	"netgate/internal/geo"
+	"netgate/internal/procinfo"
+	"netgate/internal/proxy"
+	"netgate/internal/rules"
+)
+
+// Prober is the subset of *egress.Prober the engine needs.
+type Prober interface {
+	Visible(ctx context.Context, dst netip.Addr) (egress.Info, error)
+	Interface(ctx context.Context, iface string, family int) (egress.Info, error)
+	Source(ctx context.Context) (egress.Info, error)
+	SourceCached() (egress.Info, bool)
+}
+
+// Resolver is satisfied by *net.Resolver.
+type Resolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+type Engine struct {
+	cfg    atomic.Pointer[config.Config]
+	prober Prober
+	db     geo.CountryDB // may be nil
+	events *eventlog.Writer
+	log    *slog.Logger
+	dns    *dnsmap.Map
+
+	Resolver Resolver
+	// ProcessLookup finds the process that owns a local socket endpoint; the
+	// proxy uses it to attribute client connections. nil disables lookups.
+	ProcessLookup func(proto string, local netip.AddrPort) (*procinfo.Process, error)
+}
+
+func New(cfg *config.Config, prober Prober, db geo.CountryDB, events *eventlog.Writer, log *slog.Logger) *Engine {
+	if log == nil {
+		log = slog.Default()
+	}
+	e := &Engine{
+		prober: prober, db: db, events: events, log: log, dns: dnsmap.New(),
+		Resolver: net.DefaultResolver, ProcessLookup: procinfo.OwnerOf,
+	}
+	e.cfg.Store(cfg)
+	return e
+}
+
+// Update swaps in a new configuration (hot reload).
+func (e *Engine) Update(cfg *config.Config) { e.cfg.Store(cfg) }
+
+func (e *Engine) Config() *config.Config { return e.cfg.Load() }
+
+// DNS is the shared domain↔IP map fed by sniffers and by the engine's own lookups.
+func (e *Engine) DNS() *dnsmap.Map { return e.dns }
+
+// Request describes one connection attempt from any backend.
+type Request struct {
+	Backend string // "proxy", "pf", "windivert", "check"
+	Proto   string // proxy: http | connect | socks5; packet backends: tcp | udp
+	Client  string // local endpoint of the connecting socket, if known
+	Host    string // domain name or IP literal
+	Port    uint16
+	// Hosts are extra names known for an IP-literal Host (TLS SNI, DNS map).
+	Hosts   []string
+	Process *procinfo.Process // nil if unknown
+}
+
+// TargetCheck is the country check result for one destination address.
+type TargetCheck struct {
+	IP      netip.Addr   `json:"ip"`
+	Pass    bool         `json:"pass"`
+	Reason  string       `json:"reason"`
+	Visible *egress.Info `json:"visible,omitempty"`
+	Source  *egress.Info `json:"source,omitempty"`
+}
+
+// Result is the full evaluation of one connection attempt.
+type Result struct {
+	Allow   bool           `json:"allow"`
+	Targets []netip.Addr   `json:"targets"`
+	Reason  string         `json:"reason"`
+	Watched bool           `json:"watched"` // matched a rule, or default_action is not "allow"
+	Checks  []TargetCheck  `json:"checks,omitempty"`
+	Event   eventlog.Event `json:"event"`
+}
+
+// Decide implements proxy.Decider.
+func (e *Engine) Decide(ctx context.Context, r proxy.Request) proxy.Decision {
+	req := Request{Backend: "proxy", Proto: r.Proto, Client: r.Client, Host: r.Host, Port: r.Port}
+	if e.Config().HasAppRules() {
+		req.Process = e.lookupClient(r.Client)
+	}
+	res := e.Evaluate(ctx, req)
+	if req.Process == nil && res.Watched {
+		// Attribute logged connections even when no rule needs the process.
+		e.setProcess(&res.Event, e.lookupClient(r.Client))
+	}
+	e.record(res.Event, res.Watched)
+	return proxy.Decision{Allow: res.Allow, Targets: res.Targets, Reason: res.Reason}
+}
+
+// Flow is a connection seen by a packet-level backend: the destination is
+// already an IP address.
+type Flow struct {
+	Backend string // "pf", "windivert"
+	Proto   string // "tcp" | "udp"
+	Src     netip.AddrPort
+	Dst     netip.AddrPort
+	Hosts   []string // names known for Dst besides the DNS map (e.g. TLS SNI)
+	Process *procinfo.Process
+}
+
+type FlowVerdict struct {
+	Allow  bool   `json:"allow"`
+	Reason string `json:"reason"`
+	Rule   string `json:"rule,omitempty"`
+}
+
+// DecideFlow evaluates and records one flow from a packet-level backend.
+func (e *Engine) DecideFlow(ctx context.Context, f Flow) FlowVerdict {
+	req := Request{
+		Backend: f.Backend, Proto: f.Proto, Host: f.Dst.Addr().Unmap().String(), Port: f.Dst.Port(),
+		Hosts: f.Hosts, Process: f.Process,
+	}
+	if f.Src.IsValid() {
+		req.Client = f.Src.String()
+	}
+	res := e.Evaluate(ctx, req)
+	e.record(res.Event, res.Watched)
+	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
+}
+
+// Evaluate computes the verdict without logging it.
+func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
+	start := time.Now()
+	cfg := e.cfg.Load()
+	host := rules.NormalizeHost(r.Host)
+	ev := &res.Event
+	*ev = eventlog.Event{Time: start.UTC(), Backend: r.Backend, Proto: r.Proto, Client: r.Client, Host: host, Port: r.Port}
+	e.setProcess(ev, r.Process)
+	defer func() {
+		ev.Verdict = eventlog.VerdictBlock
+		if res.Allow {
+			ev.Verdict = eventlog.VerdictAllow
+		}
+		if ev.Verdict == eventlog.VerdictBlock && len(res.Checks) == 0 && ev.Action != config.ActionBlock && ev.Action != config.ActionCheck {
+			ev.Verdict = eventlog.VerdictError
+		}
+		ev.Reason = res.Reason
+		if e.db != nil && ev.DestIP != "" {
+			ev.DestCountry, _ = e.db.Country(netip.MustParseAddr(ev.DestIP))
+		}
+		ev.DecisionMs = float64(time.Since(start).Microseconds()) / 1000
+	}()
+
+	ips, dnsErr := e.resolve(ctx, host)
+	names := []string{host}
+	if len(ips) == 1 && ips[0].String() == host {
+		// IP literal: learn which names it belongs to.
+		names = append(slices.Clone(r.Hosts), e.dns.Hosts(ips[0])...)
+		if len(names) > 0 {
+			ev.Host = names[0]
+		}
+	}
+
+	rule, action := e.match(cfg, names, ips, r.Process)
+	ev.Action = action
+	countries, check := cfg.ExpectedCountries, config.CheckVisible
+	if rule != nil {
+		ev.Rule = rule.Name
+		countries, check = cfg.RuleCountries(rule), rule.Check
+	}
+	res.Watched = rule != nil || cfg.DefaultAction != config.ActionAllow
+	if action == config.ActionCheck {
+		ev.AllowedCountries = countries
+	}
+
+	if dnsErr != nil {
+		res.Reason = "dns lookup failed: " + dnsErr.Error()
+		if action == config.ActionCheck {
+			res.Reason += " (cannot verify country)"
+		}
+		return res
+	}
+	ev.DestIP = ips[0].String()
+
+	switch action {
+	case config.ActionAllow:
+		res.Allow, res.Targets = true, ips
+		res.Reason = "allowed by " + ruleLabel(rule)
+	case config.ActionBlock:
+		res.Reason = "blocked by " + ruleLabel(rule)
+	case config.ActionCheck:
+		for _, ip := range ips {
+			tc := e.checkTarget(ctx, cfg, ip, countries, check)
+			res.Checks = append(res.Checks, tc)
+			if tc.Pass {
+				res.Targets = append(res.Targets, ip)
+			}
+		}
+		// Describe the first passing target, or the first failing one.
+		shown := res.Checks[0]
+		if len(res.Targets) > 0 {
+			res.Allow = true
+			shown = res.Checks[slices.IndexFunc(res.Checks, func(tc TargetCheck) bool { return tc.Pass })]
+		}
+		res.Reason = shown.Reason
+		if len(res.Targets) > 0 && len(res.Targets) < len(ips) {
+			res.Reason += fmt.Sprintf(" (%d of %d addresses blocked)", len(ips)-len(res.Targets), len(ips))
+		}
+		ev.DestIP = shown.IP.String()
+		fillCountries(ev, shown.Visible, shown.Source)
+	}
+	return res
+}
+
+// InterfaceVerdict tells whether traffic matched by rule may leave through
+// iface for the given address family (4 or 6). The pf backend uses it to
+// decide, per interface, whether a rule's destinations are reachable.
+func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info) {
+	cfg := e.cfg.Load()
+	switch rule.Action {
+	case config.ActionAllow:
+		return true, "allowed by rule " + rule.Name, nil
+	case config.ActionBlock:
+		return false, "blocked by rule " + rule.Name, nil
+	}
+	var vis, src *egress.Info
+	var visErr, srcErr error
+	if rule.Check == config.CheckVisible || rule.Check == config.CheckBoth {
+		var info egress.Info
+		if info, visErr = e.prober.Interface(ctx, iface, family); visErr == nil {
+			vis = &info
+		}
+	}
+	if rule.Check == config.CheckSource || rule.Check == config.CheckBoth {
+		var info egress.Info
+		if info, srcErr = e.prober.Source(ctx); srcErr == nil {
+			src = &info
+		}
+	}
+	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr)
+	return allow, reason, vis
+}
+
+// Record writes an event produced by a backend (e.g. a block seen on pflog)
+// to the event log and console.
+func (e *Engine) Record(ev eventlog.Event) {
+	if ev.Time.IsZero() {
+		ev.Time = time.Now().UTC()
+	}
+	if e.db != nil && ev.DestCountry == "" && ev.DestIP != "" {
+		if ip, err := netip.ParseAddr(ev.DestIP); err == nil {
+			ev.DestCountry, _ = e.db.Country(ip)
+		}
+	}
+	e.record(ev, true)
+}
+
+func (e *Engine) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	ips, err := e.Resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if ip = ip.Unmap(); !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	e.dns.Add(host, out, 0)
+	// The proxy dials sequentially, so try IPv4 first: broken IPv6 would
+	// otherwise cost a full dial timeout on every connection.
+	slices.SortStableFunc(out, func(a, b netip.Addr) int {
+		switch {
+		case a.Is4() && !b.Is4():
+			return -1
+		case !a.Is4() && b.Is4():
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+// match returns the first rule that applies to the program and matches any of
+// the destination names or addresses (nil if none), and the action to apply.
+func (e *Engine) match(cfg *config.Config, names []string, ips []netip.Addr, proc *procinfo.Process) (*config.Rule, string) {
+	for i := range cfg.Rules {
+		r := &cfg.Rules[i]
+		if len(r.Apps) > 0 && !proc.Matches(r.Apps) {
+			continue
+		}
+		if r.AllDestinations() ||
+			slices.ContainsFunc(names, r.Matcher.MatchHost) ||
+			slices.ContainsFunc(ips, r.Matcher.MatchIP) {
+			return r, r.Action
+		}
+	}
+	// Destinations on the local machine/network never leave through the
+	// uplink, so the country check does not apply to them.
+	if len(ips) > 0 && !slices.ContainsFunc(ips, func(ip netip.Addr) bool { return !isLocal(ip) }) {
+		return nil, config.ActionAllow
+	}
+	return nil, cfg.DefaultAction
+}
+
+func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, countries []string, check string) TargetCheck {
+	tc := TargetCheck{IP: ip}
+	var visErr, srcErr error
+	if check == config.CheckVisible || check == config.CheckBoth {
+		var info egress.Info
+		if info, visErr = e.prober.Visible(ctx, ip); visErr == nil {
+			tc.Visible = &info
+		}
+	}
+	if check == config.CheckSource || check == config.CheckBoth {
+		var info egress.Info
+		if info, srcErr = e.prober.Source(ctx); srcErr == nil {
+			tc.Source = &info
+		}
+	}
+	tc.Pass, tc.Reason = verdict(cfg, countries, check, tc.Visible, visErr, tc.Source, srcErr)
+	if tc.Source == nil && check == config.CheckVisible {
+		if info, ok := e.prober.SourceCached(); ok {
+			tc.Source = &info // informational only
+		}
+	}
+	return tc
+}
+
+// verdict applies the country rules to already-probed egress information.
+func verdict(cfg *config.Config, countries []string, check string, vis *egress.Info, visErr error, src *egress.Info, srcErr error) (bool, string) {
+	pass := true
+	var failed, passed []string
+	verify := func(kind string, info *egress.Info, err error) {
+		switch {
+		case err != nil || info == nil || info.Country == "":
+			why := kind + " country unknown"
+			if err != nil {
+				why += ": " + err.Error()
+			} else if info != nil {
+				why += fmt.Sprintf(" (%s via %s)", info.PublicIP, info.Interface)
+			}
+			if cfg.OnUnknownCountry == config.ActionAllow {
+				passed = append(passed, why+", allowed by on_unknown_country")
+				return
+			}
+			pass = false
+			failed = append(failed, why)
+		case !slices.Contains(countries, info.Country):
+			pass = false
+			failed = append(failed, fmt.Sprintf("%s country %s (%s via %s) is not in [%s]", kind, info.Country, info.PublicIP, info.Interface, strings.Join(countries, ",")))
+		case cfg.Geo.Strict && info.ProviderCountry != "" && !slices.Contains(countries, info.ProviderCountry):
+			pass = false
+			failed = append(failed, fmt.Sprintf("%s country is %s by %s but %s by the IP service (%s via %s); geo.strict requires both in [%s]",
+				kind, info.Country, info.CountrySource, info.ProviderCountry, info.PublicIP, info.Interface, strings.Join(countries, ",")))
+		default:
+			passed = append(passed, fmt.Sprintf("%s country %s (%s via %s) is allowed", kind, info.Country, info.PublicIP, info.Interface))
+		}
+	}
+	if check == config.CheckVisible || check == config.CheckBoth {
+		verify("visible", vis, visErr)
+	}
+	if check == config.CheckSource || check == config.CheckBoth {
+		verify("source", src, srcErr)
+	}
+	return pass, strings.Join(append(failed, passed...), "; ")
+}
+
+func fillCountries(ev *eventlog.Event, vis, src *egress.Info) {
+	if vis != nil {
+		ev.Interface, ev.VisibleCountry = vis.Interface, vis.Country
+		if vis.ProviderCountry != vis.Country {
+			ev.VisibleCountryAlt = vis.ProviderCountry
+		}
+		if vis.PublicIP.IsValid() {
+			ev.VisibleIP = vis.PublicIP.String()
+		}
+	}
+	if src != nil {
+		ev.SourceInterface, ev.SourceCountry = src.Interface, src.Country
+		if src.PublicIP.IsValid() {
+			ev.SourceIP = src.PublicIP.String()
+		}
+	}
+}
+
+func (e *Engine) lookupClient(client string) *procinfo.Process {
+	if e.ProcessLookup == nil {
+		return nil
+	}
+	ap, err := netip.ParseAddrPort(client)
+	if err != nil {
+		return nil
+	}
+	p, err := e.ProcessLookup("tcp", ap)
+	if err != nil {
+		e.log.Debug("process lookup failed", "client", client, "err", err)
+		return nil
+	}
+	return p
+}
+
+func (e *Engine) setProcess(ev *eventlog.Event, p *procinfo.Process) {
+	if p == nil {
+		return
+	}
+	ev.PID, ev.Process, ev.ProcessPath, ev.ProcessChain = p.PID, p.Name, p.Path, p.Chain()
+}
+
+func (e *Engine) record(ev eventlog.Event, watched bool) {
+	cfg := e.cfg.Load()
+	var write bool
+	switch ev.Verdict {
+	case eventlog.VerdictBlock:
+		write = true
+	case eventlog.VerdictError:
+		write = watched || cfg.Log.Allowed == config.LogAllowedAll
+	case eventlog.VerdictAllow:
+		write = cfg.Log.Allowed == config.LogAllowedAll || cfg.Log.Allowed == config.LogAllowedWatched && watched
+	}
+	if write && e.events != nil {
+		if err := e.events.Write(ev); err != nil {
+			e.log.Error("event log write failed", "err", err)
+		}
+	}
+
+	attrs := []any{"host", ev.Host, "port", ev.Port, "proto", ev.Proto}
+	if ev.Backend != "" && ev.Backend != "proxy" {
+		attrs = append(attrs, "backend", ev.Backend)
+	}
+	if ev.ProcessChain != "" {
+		attrs = append(attrs, "process", ev.ProcessChain)
+	}
+	if ev.Rule != "" {
+		attrs = append(attrs, "rule", ev.Rule)
+	}
+	if ev.VisibleCountry != "" {
+		attrs = append(attrs, "visible", ev.VisibleCountry+" "+ev.VisibleIP+" via "+ev.Interface)
+	}
+	if ev.SourceCountry != "" {
+		attrs = append(attrs, "source", ev.SourceCountry+" "+ev.SourceIP)
+	}
+	attrs = append(attrs, "reason", ev.Reason)
+	switch {
+	case ev.Verdict == eventlog.VerdictBlock:
+		e.log.Warn("BLOCK", attrs...)
+	case ev.Verdict == eventlog.VerdictError && watched:
+		e.log.Warn("ERROR", attrs...)
+	case watched:
+		e.log.Info("ALLOW", attrs...)
+	default:
+		e.log.Debug("pass", attrs...)
+	}
+}
+
+func ruleLabel(r *config.Rule) string {
+	if r == nil {
+		return "default_action"
+	}
+	return "rule " + r.Name
+}
+
+func isLocal(ip netip.Addr) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+}

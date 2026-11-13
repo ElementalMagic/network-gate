@@ -1,0 +1,95 @@
+# netgate — пример конфигурации. Скопируйте в netgate.yaml и отредактируйте.
+# Изменения правил, стран и действий подхватываются на лету (без перезапуска).
+# Относительные пути считаются от каталога этого файла.
+
+# Адрес локального прокси (HTTP + SOCKS5 на одном порту).
+listen: 127.0.0.1:8899
+
+# Страна (ISO 3166-1 alpha-2), которую должен видеть ресурс. Можно несколько.
+expected_countries: [NL]
+
+# Что делать с адресами, которые не попали ни в одно правило:
+#   allow — пропускать без проверки (режим «списка наблюдения»)
+#   check — проверять страну для всего трафика
+#   block — блокировать всё, что не разрешено правилами
+default_action: allow
+
+# Если страну определить не удалось (нет сети до сервисов определения IP и т.п.):
+#   block — не пропускать (безопасный вариант), allow — пропускать
+on_unknown_country: block
+
+# Перенастроить системный прокси macOS на netgate на время работы
+# (то же самое, что флаг -system-proxy). Настройки восстанавливаются при выходе.
+system_proxy: false
+
+# Системный перехват всего трафика всех программ (TCP, UDP, QUIC) — нужен root/администратор:
+#   macOS — файрвол pf + отслеживание DNS; Windows — драйвер WinDivert (знает процесс каждого соединения).
+# На macOS pf не различает программы: правила с apps там соблюдаются через прокси и `netgate jail`.
+firewall:
+  enabled: true
+  resolve_interval: 5m      # как часто заранее разрешать домены из правил
+
+# `netgate jail -- команда` / `netgate shell` (macOS): программа и всё, что она запускает,
+# выходят в сеть только через netgate; прямые соединения, UDP и QUIC запрещены песочницей.
+jail:
+  allow_localhost: false    # true — разрешить любые локальные порты (локальный прокси другого приложения обойдёт netgate)
+  allow_local_ports: []     # например [3000, 5432] для локальных серверов разработки
+
+# Веб-интерфейс. Ссылку со скрытым ключом печатает `netgate run`, открывает `netgate ui`.
+ui:
+  listen: 127.0.0.1:8900    # off — выключить
+
+log:
+  file: logs/events.jsonl   # журнал событий в формате JSON Lines
+  allowed: watched          # какие разрешённые соединения писать: none | watched | all (блокировки пишутся всегда)
+  level: info               # debug | info | warn | error — подробность вывода в консоль
+  max_size_mb: 50           # после этого размера файл переименовывается в .1
+
+geo:
+  # Офлайн-база стран. Скачать: netgate geo-update
+  mmdb: data/country.mmdb
+  # Базы геолокации иногда расходятся (например, офлайн-база говорит CZ, а сервис
+  # определения IP — DE). strict: true — пропускать, только если обе страны разрешены.
+  strict: false
+
+egress:
+  cache_ttl: 2m             # сколько помнить внешний IP/страну интерфейса
+  fail_ttl: 10s             # сколько помнить неудачную проверку
+  probe_timeout: 5s
+  source_interface: auto    # физический интерфейс «реального» местоположения (en0 и т.п.)
+  # providers:              # свои сервисы определения IP (JSON с полями ip и country)
+  #   - https://api.country.is/
+
+# Правила проверяются по порядку, срабатывает первое совпавшее (с учётом apps).
+# Записи в match/files:
+#   example.com       — сам домен и все поддомены
+#   *.example.com     — только поддомены
+#   203.0.113.7       — один IP (IPv4/IPv6)
+#   203.0.113.0/24    — диапазон CIDR
+rules:
+  - name: ai-services
+    action: check           # check | allow | block
+    # countries: [NL, DE]   # если не задано — берётся expected_countries
+    check: visible          # visible — страна, которую видит ресурс; source — реальная страна; both — обе
+    match:
+      - chatgpt.com
+      - openai.com
+      - claude.ai
+      - anthropic.com
+
+  # Только для программ: всё, что запущено из терминала Ghostty (curl, git, npm, python…),
+  # должно выходить из NL. apps — имя программы, приложение (.app) или полный путь;
+  # совпадение по любому «родителю», поэтому достаточно указать терминал.
+  - name: terminal-only-nl
+    action: check
+    apps: [ghostty, Terminal, iTerm2, WindowsTerminal.exe]
+    # match не задан — правило относится ко всем адресам этих программ
+
+  - name: banks-home-only
+    action: check
+    countries: [RU]
+    check: visible
+    match:
+      - sberbank.ru
+      - "*.tbank.ru"
+    # files: [lists/banks.txt]   # по одной записи на строку, # — комментарии

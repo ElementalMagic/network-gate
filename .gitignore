@@ -1,0 +1,7 @@
+/netgate
+/netgate.exe
+/netgate.yaml
+/logs/
+/data/
+/dist/
+.DS_Store

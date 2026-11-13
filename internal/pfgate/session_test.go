@@ -1,0 +1,339 @@
+package pfgate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"netgate/internal/egress"
+	"netgate/internal/policy"
+)
+
+var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// fakeProber reports a fixed country per interface.
+type fakeProber struct {
+	mu        sync.Mutex
+	countries map[string]string
+}
+
+func (p *fakeProber) set(iface, country string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.countries == nil {
+		p.countries = map[string]string{}
+	}
+	p.countries[iface] = country
+}
+
+func (p *fakeProber) Interface(_ context.Context, iface string, family int) (egress.Info, error) {
+	p.mu.Lock()
+	c := p.countries[iface]
+	p.mu.Unlock()
+	if c == "" {
+		return egress.Info{}, fmt.Errorf("probe via %s failed", iface)
+	}
+	return egress.Info{Interface: iface, Family: family, Country: c, PublicIP: netip.MustParseAddr("192.0.2.200")}, nil
+}
+
+func (p *fakeProber) Visible(context.Context, netip.Addr) (egress.Info, error) {
+	return egress.Info{}, errors.New("unused")
+}
+func (p *fakeProber) Source(context.Context) (egress.Info, error) {
+	return egress.Info{}, errors.New("unused")
+}
+func (p *fakeProber) SourceCached() (egress.Info, bool) { return egress.Info{}, false }
+
+// fakePF records what the session asks pf to do.
+type fakePF struct {
+	mu       sync.Mutex
+	ruleset  string
+	loads    int
+	tables   map[string][]string
+	adds     []string
+	enabled  int
+	released []string
+	flushed  bool
+	verify   []error // returned by successive Verify calls
+}
+
+func (f *fakePF) do(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+func (f *fakePF) Enable(context.Context) (token string, err error) {
+	f.do(func() {
+		f.enabled++
+		token = fmt.Sprint(1233 + f.enabled)
+	})
+	return token, nil
+}
+func (f *fakePF) Release(_ context.Context, token string) error {
+	f.do(func() { f.released = append(f.released, token) })
+	return nil
+}
+func (f *fakePF) Verify(context.Context) (err error) {
+	f.do(func() {
+		if len(f.verify) > 0 {
+			err, f.verify = f.verify[0], f.verify[1:]
+		}
+	})
+	return err
+}
+func (f *fakePF) LoadRules(_ context.Context, rs string) error {
+	f.do(func() { f.ruleset, f.loads = rs, f.loads+1 })
+	return nil
+}
+func (f *fakePF) ReplaceTable(_ context.Context, t string, e []string) error {
+	f.do(func() { f.tables[t] = slices.Clone(e) })
+	return nil
+}
+func (f *fakePF) AddTable(_ context.Context, t string, e []string) error {
+	f.do(func() {
+		f.tables[t] = append(f.tables[t], e...)
+		f.adds = append(f.adds, t+":"+strings.Join(e, ","))
+	})
+	return nil
+}
+func (f *fakePF) KillTable(_ context.Context, t string) error {
+	f.do(func() { delete(f.tables, t) })
+	return nil
+}
+func (f *fakePF) Flush(context.Context) error {
+	f.do(func() { f.flushed, f.ruleset, f.tables = true, "", map[string][]string{} })
+	return nil
+}
+
+func (f *fakePF) has(table, entry string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.tables[table], entry)
+}
+
+func (f *fakePF) rules() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ruleset
+}
+
+type fakeNet struct {
+	mu  sync.Mutex
+	ifs []netIface
+}
+
+func (n *fakeNet) list() ([]netIface, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.ifs), nil
+}
+
+func (n *fakeNet) set(ifs ...netIface) {
+	n.mu.Lock()
+	n.ifs = ifs
+	n.mu.Unlock()
+}
+
+type fakeResolver map[string][]netip.Addr
+
+func (r fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if ips, ok := r[host]; ok {
+		return ips, nil
+	}
+	return nil, errors.New("no such host")
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	ip := netip.MustParseAddr
+	cfg := testConfig(t)
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	prober.set("en0", "RU")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+
+	en0 := netIface{Name: "en0", Index: 4, Flags: net.FlagUp, Addrs: []netip.Addr{ip("192.168.1.10"), ip("2001:db8::10")}}
+	utun := netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{ip("10.8.0.2")}}
+	lo := netIface{Name: "lo0", Index: 1, Flags: net.FlagUp | net.FlagLoopback, Addrs: []netip.Addr{ip("127.0.0.1")}}
+	nw := &fakeNet{}
+	nw.set(lo, en0, utun)
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{
+		pf: pf, interfaces: nw.list, watch: 10 * time.Millisecond, settle: 10 * time.Millisecond,
+		resolver: fakeResolver{"chatgpt.com": {ip("104.18.32.47"), ip("2606:4700::6812:202f")}, "ads.example": {ip("192.0.2.66")}},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+
+	// Verified: IPv4 may use the DE tunnel; en0 (RU) and IPv6 are blocked.
+	waitFor(t, "IPv4 allowed via utun16", func() bool {
+		return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0> tag NG_OK_0 no state\n"+
+			"block drop out log quick inet to <ng_r0> ! tagged NG_OK_0\n"+
+			"block drop out log quick inet6 to <ng_r0>\n")
+	})
+	if strings.Contains(pf.rules(), "pass out on en0") {
+		t.Errorf("en0 (RU) allowed:\n%s", pf.rules())
+	}
+	waitFor(t, "resolved and static addresses in the tables", func() bool {
+		return pf.has("ng_r0", "104.18.32.47") && pf.has("ng_r0", "2606:4700::6812:202f") &&
+			pf.has("ng_r0", "203.0.113.0/24") && pf.has("ng_r2", "192.0.2.66") && pf.has("ng_r2", "198.51.100.66")
+	})
+	st := b.Status()
+	rules := st.Detail["rules"].([]ruleStatus)
+	if !st.Active || st.Name != "pf" || len(rules) != 3 ||
+		!strings.HasPrefix(rules[0].Summary, "rule ai: allowed IPv4 via utun16 (DE), IPv6 via nothing; blocked elsewhere;") {
+		t.Errorf("status = %+v", st)
+	}
+	if sk := st.Detail["skipped_rules"].([]string); !slices.Equal(sk, []string{"terminal"}) {
+		t.Errorf("skipped = %v", sk)
+	}
+
+	// A sniffed answer for a watched subdomain is added at once; sinkhole
+	// and private answers are not.
+	eng.DNS().Add("sinkhole.chatgpt.com", []netip.Addr{ip("0.0.0.0"), ip("127.0.0.1"), ip("192.168.1.1"), ip("fe80::1")}, time.Minute)
+	eng.DNS().Add("api.chatgpt.com", []netip.Addr{ip("192.0.2.99")}, time.Minute)
+	eng.DNS().Add("unrelated.example", []netip.Addr{ip("192.0.2.98")}, time.Minute)
+	waitFor(t, "learned address added", func() bool { return pf.has("ng_r0", "192.0.2.99") })
+	pf.mu.Lock()
+	if !slices.Contains(pf.adds, "ng_r0:192.0.2.99") {
+		t.Errorf("not added incrementally: %v", pf.adds)
+	}
+	pf.mu.Unlock()
+	for _, bad := range []string{"0.0.0.0", "127.0.0.1", "192.168.1.1", "fe80::1"} {
+		if pf.has("ng_r0", bad) {
+			t.Errorf("sinkhole/private answer %s entered the table", bad)
+		}
+	}
+
+	// The VPN drops: utun16 is gone, so nothing may pass any more.
+	nw.set(lo, en0)
+	waitFor(t, "fail closed after the tunnel vanished", func() bool {
+		return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n")
+	})
+
+	// It reconnects as utun17 in NL, which is not allowed either; then the
+	// config changes to allow NL.
+	prober.set("utun17", "NL")
+	nw.set(lo, en0, netIface{Name: "utun17", Index: 34, Flags: net.FlagUp, Addrs: []netip.Addr{ip("10.9.0.2")}})
+	cfg2 := testConfig(t)
+	cfg2.Rules[0].Countries = []string{"DE", "NL"}
+	if err := cfg2.Finalize(cfg.Path); err != nil {
+		t.Fatal(err)
+	}
+	eng.Update(cfg2)
+	b.Reload()
+	waitFor(t, "NL tunnel allowed after reload", func() bool {
+		return strings.Contains(pf.rules(), "pass out on utun17 inet to <ng_r0> tag NG_OK_0 no state\n")
+	})
+	if !pf.has("ng_r0", "192.0.2.99") {
+		t.Error("learned address lost on reload")
+	}
+
+	// Without the block rule, "bank" moves to index 2: ng_r2 becomes its
+	// table and the now unused ng_r3 is removed.
+	cfg3 := testConfig(t)
+	cfg3.Rules = slices.Delete(cfg3.Rules, 2, 3)
+	if err := cfg3.Finalize(cfg.Path); err != nil {
+		t.Fatal(err)
+	}
+	eng.Update(cfg3) // picked up by polling, without Reload
+	waitFor(t, "tables follow the rule order", func() bool {
+		pf.mu.Lock()
+		defer pf.mu.Unlock()
+		_, r3 := pf.tables["ng_r3"]
+		return !r3 && !slices.Contains(pf.tables["ng_r2"], "198.51.100.66") &&
+			!strings.Contains(pf.ruleset, "block drop out log quick to <ng_r2>")
+	})
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run = %v", err)
+	}
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if pf.enabled != 1 || !pf.flushed || !slices.Equal(pf.released, []string{"1234"}) {
+		t.Errorf("cleanup: enabled=%v flushed=%v released=%q", pf.enabled, pf.flushed, pf.released)
+	}
+	if st := b.Status(); st.Active {
+		t.Error("still active after Run returned")
+	}
+}
+
+// failingPF fails to load the ruleset.
+type failingPF struct{ fakePF }
+
+func (f *failingPF) LoadRules(context.Context, string) error { return errors.New("syntax error") }
+
+func TestSessionStartFailureCleansUp(t *testing.T) {
+	eng := policy.New(testConfig(t), &fakeProber{}, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	pf := &failingPF{fakePF{tables: map[string][]string{}}}
+	s := newSession(b, hooks{pf: pf, interfaces: (&fakeNet{}).list})
+	err := s.run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "syntax error") {
+		t.Fatalf("run = %v", err)
+	}
+	if !pf.flushed || pf.enabled != 0 || len(pf.released) != 0 {
+		t.Errorf("flushed=%v enabled=%v released=%v", pf.flushed, pf.enabled, pf.released)
+	}
+}
+
+func TestRunValidates(t *testing.T) {
+	if err := New(Options{}).Run(context.Background()); err == nil {
+		t.Error("Run without an engine succeeded")
+	}
+	eng := policy.New(testConfig(t), &fakeProber{}, nil, nil, discard)
+	if err := New(Options{Engine: eng, Anchor: "bad anchor"}).Run(context.Background()); err == nil {
+		t.Error("Run with a bad anchor succeeded")
+	}
+	b := New(Options{Engine: eng})
+	if b.Name() != "pf" || b.anchor != defaultAnchor {
+		t.Errorf("defaults: %q %q", b.Name(), b.anchor)
+	}
+	b.Reload()
+	b.Reload() // never blocks
+}
+
+func TestCheckPF(t *testing.T) {
+	eng := policy.New(testConfig(t), &fakeProber{}, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	pf := &fakePF{tables: map[string][]string{}, verify: []error{errPFDisabled, errors.New("main ruleset replaced"), nil}}
+	s := newSession(b, hooks{pf: pf})
+	s.tokens = []string{"1"}
+
+	s.checkPF(context.Background()) // disabled by someone: enabled again
+	if st := b.Status(); pf.enabled != 1 || !slices.Equal(s.tokens, []string{"1", "1234"}) || !st.Active || st.Error != "" {
+		t.Errorf("after re-enable: enabled=%d tokens=%v status=%+v", pf.enabled, s.tokens, st)
+	}
+	s.checkPF(context.Background()) // anchor no longer reached
+	if st := b.Status(); st.Active || !strings.Contains(st.Error, "main ruleset replaced") {
+		t.Errorf("after ruleset replaced: %+v", st)
+	}
+	s.checkPF(context.Background())
+	if st := b.Status(); !st.Active {
+		t.Errorf("not active again: %+v", st)
+	}
+}

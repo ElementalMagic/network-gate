@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>netgate — вход</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="login">
+<main class="login-card">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V9l8-6 8 6v12h-5v-7H9v7z"/></svg>
+    <span class="brand-name">netgate</span>
+  </div>
+  <h1>Нужна ссылка для входа</h1>
+  <p>Эта панель управляет правилами сетевого фильтра, поэтому открыть её можно только по ссылке с ключом доступа.</p>
+  <p>Ссылку печатает команда <code>netgate run</code> при запуске. Если окно уже закрыто, выполните в терминале:</p>
+  <pre><code>netgate ui</code></pre>
+  <p class="muted">Если netgate работает как системная служба, команде нужны права администратора (<code>sudo netgate ui</code> на macOS).</p>
+  <p class="muted">Откройте показанную ссылку в этом браузере — ключ сохранится, и дальше вход не понадобится.</p>
+</main>
+</body>
+</html>

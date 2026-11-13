@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>netgate</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+<script type="module" src="/assets/js/app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V9l8-6 8 6v12h-5v-7H9v7z"/></svg>
+    <span class="brand-name">netgate</span>
+  </div>
+  <nav class="tabs" aria-label="Разделы">
+    <a href="#status" data-tab="status">Статус</a>
+    <a href="#rules" data-tab="rules">Правила</a>
+    <a href="#settings" data-tab="settings">Настройки</a>
+    <a href="#journal" data-tab="journal">Журнал</a>
+    <a href="#check" data-tab="check">Проверка</a>
+  </nav>
+  <div class="health" id="health" role="status" aria-live="polite"><span class="dot"></span><span class="health-text">Подключение…</span></div>
+</header>
+
+<div class="savebar" id="savebar" hidden>
+  <div class="savebar-inner">
+    <div class="savebar-text">
+      <strong id="savebar-title">Есть несохранённые изменения</strong>
+      <ul class="savebar-errors" id="savebar-errors"></ul>
+    </div>
+    <div class="savebar-actions">
+      <button type="button" class="btn ghost" id="discard-btn">Отменить</button>
+      <button type="button" class="btn primary" id="save-btn">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<main id="main">
+  <section id="view-status" class="view" data-view="status" hidden></section>
+  <section id="view-rules" class="view" data-view="rules" hidden></section>
+  <section id="view-settings" class="view" data-view="settings" hidden></section>
+  <section id="view-journal" class="view wide" data-view="journal" hidden></section>
+  <section id="view-check" class="view" data-view="check" hidden></section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<dialog id="rule-dialog" class="dialog" aria-labelledby="rule-dialog-title"></dialog>
+</body>
+</html>
