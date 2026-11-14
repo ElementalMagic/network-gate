@@ -26,6 +26,7 @@ import (
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
 	"netgate/internal/geo"
+	"netgate/internal/localproxy"
 	"netgate/internal/policy"
 	"netgate/internal/service"
 	"netgate/internal/sysproxy"
@@ -157,7 +158,7 @@ func setup(cfgPath string, withEvents bool) (*app, error) {
 		ProbeTimeout:    time.Duration(cfg.Egress.ProbeTimeout),
 		Providers:       cfg.Egress.Providers,
 		SourceInterface: cfg.Egress.SourceInterface,
-		PreferDB:        cfg.Geo.Prefer == "mmdb",
+		Prefer:          proberPrefer(cfg),
 		Logger:          a.log,
 	}, a.db)
 
@@ -169,6 +170,17 @@ func setup(cfgPath string, withEvents bool) (*app, error) {
 	}
 	a.engine = policy.New(cfg, a.prober, a.db, a.events, a.log)
 	return a, nil
+}
+
+// proberPrefer translates geo.prefer for the prober.
+func proberPrefer(cfg *config.Config) string {
+	switch cfg.Geo.Prefer {
+	case config.GeoCloudflare:
+		return egress.PreferProvider
+	case config.GeoMMDB:
+		return egress.PreferDB
+	}
+	return egress.PreferLocation
 }
 
 func cmdCheck(args []string) error {
@@ -224,17 +236,45 @@ func cmdStatus(args []string) error {
 	if src, err := a.prober.Source(ctx); err != nil {
 		fmt.Printf("source (real):       unknown: %v\n", err)
 	} else {
-		fmt.Printf("source (real):       %s  %s via %s\n", orUnknown(src.Country), src.PublicIP, src.Interface)
+		fmt.Printf("source (real):       %s  %s via %s\n%s", orUnknown(src.Country), src.PublicIP, src.Interface, fmtOpinions(src))
 	}
 	for _, dst := range defaultRouteProbes {
 		label := fmt.Sprintf("visible (IPv%d):", map[bool]int{true: 4, false: 6}[dst.Is4()])
 		if vis, err := a.prober.Visible(ctx, dst); err != nil {
 			fmt.Printf("%-20s unknown: %v\n", label, err)
 		} else {
-			fmt.Printf("%-20s %s  %s via %s (%s)\n", label, orUnknown(vis.Country), vis.PublicIP, vis.Interface, vis.CountrySource)
+			fmt.Printf("%-20s %s  %s via %s (%s)\n%s", label, orUnknown(vis.Country), vis.PublicIP, vis.Interface, vis.CountrySource, fmtOpinions(vis))
+		}
+	}
+	// A VPN app in "system proxy" mode: what browsers that use it show.
+	proxies, _ := localproxy.System()
+	for _, p := range proxies {
+		scheme := "http"
+		if p.Kind == "socks" {
+			scheme = "socks5"
+		}
+		if vis, err := a.prober.Proxy(ctx, scheme+"://"+p.Addr.String()); err != nil {
+			fmt.Printf("%-20s %s: unknown: %v\n", "via local proxy:", p, err)
+		} else {
+			fmt.Printf("%-20s %s  %s via %s (%s)\n%s", "via local proxy:", orUnknown(vis.Country), vis.PublicIP, p, vis.CountrySource, fmtOpinions(vis))
 		}
 	}
 	return nil
+}
+
+// fmtOpinions lists what each geolocation source says, indented.
+func fmtOpinions(info egress.Info) string {
+	if len(info.Opinions) == 0 {
+		return ""
+	}
+	parts := make([]string, len(info.Opinions))
+	for i, o := range info.Opinions {
+		parts[i] = o.Source + "=" + o.Country
+		if o.Detail != "" {
+			parts[i] += "(" + o.Detail + ")"
+		}
+	}
+	return "                     sources: " + strings.Join(parts, " ") + "\n"
 }
 
 func cmdGeoUpdate(args []string) error {

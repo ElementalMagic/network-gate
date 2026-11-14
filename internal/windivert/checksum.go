@@ -78,10 +78,33 @@ func buildRST(pkt []byte) ([]byte, error) {
 	} else if p.TCPFlags&packet.FlagSYN == 0 {
 		return nil, errors.New("windivert: TCP packet without SYN or ACK")
 	}
-	src, dst := p.Dst.Addr(), p.Src.Addr()
+	return tcpPacket(p.Version, p.Dst, p.Src, seq, ack, packet.FlagRST|packet.FlagACK), nil
+}
 
+// buildRSTForward returns a TCP RST|ACK from the sender of a TCP packet to its
+// destination, as if the sender aborted the connection instead of sending
+// the packet (which must be dropped): it carries the packet's own sequence
+// number, the one the receiver expects next. Checksums are filled in.
+func buildRSTForward(pkt []byte) ([]byte, error) {
+	pkt = trimIP(pkt)
+	p, err := packet.Parse(pkt)
+	if err != nil {
+		return nil, err
+	}
+	if p.Proto != packet.ProtoTCP || p.TCPFlags&packet.FlagRST != 0 || p.TCPFlags&packet.FlagACK == 0 {
+		return nil, errors.New("windivert: not an established TCP packet that can be reset")
+	}
+	seq := binary.BigEndian.Uint32(pkt[p.HeaderLen+4:])
+	ack := binary.BigEndian.Uint32(pkt[p.HeaderLen+8:])
+	return tcpPacket(p.Version, p.Src, p.Dst, seq, ack, packet.FlagRST|packet.FlagACK), nil
+}
+
+// tcpPacket builds an IPv4 or IPv6 packet carrying a bare TCP header with
+// the given flags, checksums filled in.
+func tcpPacket(version int, from, to netip.AddrPort, seq, ack uint32, flags uint8) []byte {
+	src, dst := from.Addr(), to.Addr()
 	var out, tcp []byte
-	if p.Version == 4 {
+	if version == 4 {
 		out = make([]byte, 20+20)
 		ip := out[:20]
 		ip[0] = 0x45 // version 4, 20-byte header
@@ -104,14 +127,14 @@ func buildRST(pkt []byte) ([]byte, error) {
 		copy(ip[24:40], dst.AsSlice())
 		tcp = out[40:]
 	}
-	binary.BigEndian.PutUint16(tcp[0:], p.Dst.Port())
-	binary.BigEndian.PutUint16(tcp[2:], p.Src.Port())
+	binary.BigEndian.PutUint16(tcp[0:], from.Port())
+	binary.BigEndian.PutUint16(tcp[2:], to.Port())
 	binary.BigEndian.PutUint32(tcp[4:], seq)
 	binary.BigEndian.PutUint32(tcp[8:], ack)
 	tcp[12] = 5 << 4 // 20-byte header
-	tcp[13] = packet.FlagRST | packet.FlagACK
+	tcp[13] = flags
 	binary.BigEndian.PutUint16(tcp[16:], transportChecksum(src, dst, packet.ProtoTCP, tcp))
-	return out, nil
+	return out
 }
 
 // trimIP cuts b to the length its IP header declares, dropping link-layer

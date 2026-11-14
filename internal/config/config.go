@@ -97,11 +97,25 @@ type LogConfig struct {
 	MaxSizeMB int    `yaml:"max_size_mb" json:"max_size_mb"`
 }
 
+// How the country is chosen when geolocation sources disagree (geo.prefer).
+const (
+	// GeoLocation: where the exit server physically is — the country of
+	// the Cloudflare datacenter that answered, once another source (the
+	// offline database, 2ip.io, ipinfo.io…) confirms it; otherwise as
+	// GeoCloudflare. Matches what VPN providers and most IP sites report.
+	GeoLocation = "location"
+	// GeoCloudflare: what Cloudflare says, i.e. exactly the country sites
+	// behind Cloudflare (chatgpt.com, claude.ai, …) see.
+	GeoCloudflare = "cloudflare"
+	// GeoMMDB: the offline database.
+	GeoMMDB = "mmdb"
+)
+
 type GeoConfig struct {
 	MMDB string `yaml:"mmdb" json:"mmdb"`
 	// Prefer picks the country used for checks when sources disagree:
-	// "provider" (default: the echo service, Cloudflare first — what sites
-	// behind Cloudflare see) or "mmdb" (the offline database).
+	// GeoLocation (default), GeoCloudflare or GeoMMDB. "provider", which
+	// versions before 0.4 wrote into every saved config, means the default.
 	Prefer string `yaml:"prefer" json:"prefer"`
 	// Strict requires both the offline database and the echo service (when
 	// both have an answer) to name an allowed country.
@@ -262,8 +276,8 @@ func (c *Config) setDefaults() {
 	if c.Geo.MMDB == "" {
 		c.Geo.MMDB = "data/country.mmdb"
 	}
-	if c.Geo.Prefer == "" {
-		c.Geo.Prefer = "provider"
+	if c.Geo.Prefer == "" || c.Geo.Prefer == "provider" {
+		c.Geo.Prefer = GeoLocation
 	}
 	if c.Firewall.ResolveInterval == 0 {
 		c.Firewall.ResolveInterval = Duration(5 * time.Minute)
@@ -299,8 +313,8 @@ func (c *Config) validate() error {
 	if !oneOf(c.OnUnknownCountry, ActionAllow, ActionBlock) {
 		add("on_unknown_country: must be allow or block, got %q", c.OnUnknownCountry)
 	}
-	if !oneOf(c.Geo.Prefer, "provider", "mmdb") {
-		add("geo.prefer: must be provider or mmdb, got %q", c.Geo.Prefer)
+	if !oneOf(c.Geo.Prefer, GeoLocation, GeoCloudflare, GeoMMDB) {
+		add("geo.prefer: must be location, cloudflare or mmdb, got %q", c.Geo.Prefer)
 	}
 	if !oneOf(c.Log.Allowed, LogAllowedNone, LogAllowedWatched, LogAllowedAll) {
 		add("log.allowed: must be none, watched or all, got %q", c.Log.Allowed)

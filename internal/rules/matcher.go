@@ -56,6 +56,9 @@ func (m *Matcher) Add(entry string) error {
 	return nil
 }
 
+// HasPrefixes reports whether any entry is an IP address or range.
+func (m *Matcher) HasPrefixes() bool { return len(m.prefixes) > 0 }
+
 // Len reports the number of entries.
 func (m *Matcher) Len() int { return len(m.withSubs) + len(m.subsOnly) + len(m.prefixes) }
 

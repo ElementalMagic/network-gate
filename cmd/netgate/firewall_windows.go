@@ -1,38 +1,50 @@
 package main
 
 import (
-	"strings"
-
-	"golang.org/x/sys/windows/registry"
+	"net"
+	"strconv"
 
 	"netgate/internal/backend"
+	"netgate/internal/localproxy"
 	"netgate/internal/windivert"
 )
 
 func newFirewall(a *app) ([]backend.Backend, func(), error) {
-	warnSystemProxy(a)
-	return []backend.Backend{windivert.New(windivert.Options{Engine: a.engine, Logger: a.log})}, func() {}, nil
+	return []backend.Backend{windivert.New(windivert.Options{
+		Engine: a.engine, Logger: a.log, LocalProxies: localProxies(a),
+	})}, func() {}, nil
 }
 
-// warnSystemProxy: when a VPN app runs in "system proxy" mode, browsers send
-// everything to its local proxy (127.0.0.1:port) and the real destinations
-// are hidden inside that connection, so netgate cannot check them.
-func warnSystemProxy(a *app) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
-	if err != nil {
-		return
+// localProxies returns the local proxies of the system proxy settings: when
+// a VPN app runs in "system proxy" mode, browsers send everything to its
+// port on 127.0.0.1, and WinDivert reads the destinations from those
+// connections. netgate's own proxy checks its connections itself.
+func localProxies(a *app) func() []localproxy.Proxy {
+	var own uint64
+	if _, port, err := net.SplitHostPort(a.cfg.Listen); err == nil {
+		own, _ = strconv.ParseUint(port, 10, 16)
 	}
-	defer k.Close()
-	enabled, _, err := k.GetIntegerValue("ProxyEnable")
-	if err != nil || enabled == 0 {
-		return
+	var last []localproxy.Proxy
+	var lastErr string
+	return func() []localproxy.Proxy {
+		list, err := localproxy.System()
+		if err != nil {
+			if err.Error() != lastErr {
+				a.log.Warn("cannot read the system proxy settings; keeping the last ones", "err", err)
+			}
+			lastErr = err.Error()
+			return last // a failed read must not drop (and reset) every proxied connection
+		}
+		lastErr = ""
+		out := list[:0]
+		for _, p := range list {
+			if uint64(p.Addr.Port()) != own {
+				out = append(out, p)
+			}
+		}
+		last = out
+		return out
 	}
-	server, _, _ := k.GetStringValue("ProxyServer")
-	if strings.Contains(server, a.cfg.Listen) {
-		return // pointing at netgate itself
-	}
-	a.log.Warn("Windows system proxy is enabled: browsers send their traffic to that proxy, which hides the real destinations from netgate. "+
-		"Switch the VPN app to TUN mode (or point the system proxy at netgate)", "proxy", server)
 }
 
 func shareWithAdmins(string) {}

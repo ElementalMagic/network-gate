@@ -77,6 +77,7 @@ type statusResponse struct {
 	DefaultAction     string            `json:"default_action"`
 	OnUnknownCountry  string            `json:"on_unknown_country"`
 	GeoStrict         bool              `json:"geo_strict"`
+	GeoPrefer         string            `json:"geo_prefer"`
 	RuleCount         int               `json:"rule_count"`
 	EventsEnabled     bool              `json:"events_enabled"`
 	Pause             policy.PauseState `json:"pause"`
@@ -96,6 +97,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		DefaultAction:     cfg.DefaultAction,
 		OnUnknownCountry:  cfg.OnUnknownCountry,
 		GeoStrict:         cfg.Geo.Strict,
+		GeoPrefer:         cfg.Geo.Prefer,
 		RuleCount:         len(cfg.Rules),
 		EventsEnabled:     s.d.Events != nil,
 		Pause:             s.d.Engine.PauseState(),

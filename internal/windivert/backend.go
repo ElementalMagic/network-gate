@@ -13,6 +13,9 @@
 // re-injected unchanged; blocked ones are dropped and, for TCP, answered
 // with a RST so the application fails fast.
 //
+// Programs that send everything to a local proxy (a VPN app in "system
+// proxy" mode) are handled by a second handle, see proxyflows.go.
+//
 // The pure-Go DLL binding and Run live in windivert_windows.go; everything
 // else is platform-independent and unit-tested on any OS.
 package windivert
@@ -23,12 +26,14 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"netgate/internal/backend"
 	"netgate/internal/dnsmap"
+	"netgate/internal/localproxy"
 	"netgate/internal/packet"
 	"netgate/internal/policy"
 	"netgate/internal/procinfo"
@@ -57,6 +62,10 @@ type Options struct {
 	// DLLPath is WinDivert.dll; WinDivert64.sys must be in the same
 	// directory. Default: next to the executable.
 	DLLPath string
+	// LocalProxies lists the local proxies programs are told to use (the
+	// system proxy settings), polled every few seconds; connections to
+	// them are inspected. nil: none are.
+	LocalProxies func() []localproxy.Proxy
 }
 
 // Backend implements backend.Backend.
@@ -74,13 +83,23 @@ type Backend struct {
 	selfPID  int
 	now      func() time.Time
 	flows    *flowTable
+	// lenient: nothing is enforced (paused, or no rules), so connections
+	// that cannot be checked need not be cut.
+	lenient func() bool
+
+	localProxies func() []localproxy.Proxy
+	proxyTable   *proxyTable // connections to local proxies, kept across handles
 
 	active atomic.Bool
 	mu     sync.Mutex
 	err    string
 	driver string // driver version, e.g. "2.2"
-	stats  struct {
+	// proxies are the local proxies being inspected, for Status.
+	proxies  []string
+	proxyErr string
+	stats    struct {
 		decided, allowed, blocked, rechecks, cut, dnsAnswers, queueDrops, sendErrors atomic.Int64
+		proxyDecided, proxyBlocked, proxyReset                                       atomic.Int64
 	}
 }
 
@@ -91,13 +110,15 @@ func New(o Options) *Backend {
 	b := &Backend{
 		log: o.Logger, dllPath: o.DLLPath, dns: dnsmap.New(),
 		ownerPID: ownerPIDFunc, process: procinfo.ByPID, selfPID: os.Getpid(),
-		now: time.Now, flows: newFlowTable(),
+		now: time.Now, flows: newFlowTable(), localProxies: o.LocalProxies, proxyTable: newProxyTable(),
 	}
 	if b.log == nil {
 		b.log = slog.Default()
 	}
 	if o.Engine != nil {
-		b.decide, b.recheck, b.dns = o.Engine.DecideFlow, o.Engine.RecheckFlow, o.Engine.DNS()
+		e := o.Engine
+		b.decide, b.recheck, b.dns = e.DecideFlow, e.RecheckFlow, e.DNS()
+		b.lenient = e.Lenient
 	}
 	return b
 }
@@ -107,7 +128,7 @@ func (b *Backend) Name() string { return Name }
 func (b *Backend) Status() backend.Status {
 	b.mu.Lock()
 	st := backend.Status{Name: Name, Active: b.active.Load(), Error: b.err}
-	driver := b.driver
+	driver, proxies, proxyErr := b.driver, b.proxies, b.proxyErr
 	b.mu.Unlock()
 	st.Detail = map[string]any{
 		"flows_decided": b.stats.decided.Load(),
@@ -122,6 +143,16 @@ func (b *Backend) Status() backend.Status {
 	}
 	if driver != "" {
 		st.Detail["driver_version"] = driver
+	}
+	if len(proxies) > 0 {
+		st.Detail["local_proxies"] = strings.Join(proxies, ", ")
+		st.Detail["proxied_decided"] = b.stats.proxyDecided.Load()
+		st.Detail["proxied_blocked"] = b.stats.proxyBlocked.Load()
+		st.Detail["proxied_reset"] = b.stats.proxyReset.Load() // connections opened before they could be checked
+		st.Detail["proxied_tracked"] = b.proxyTable.len()
+	}
+	if proxyErr != "" {
+		st.Detail["local_proxy_error"] = proxyErr
 	}
 	return st
 }

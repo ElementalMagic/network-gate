@@ -22,6 +22,16 @@ import (
 type fakeProber struct {
 	vpn, isp  egress.Info
 	sourceErr error
+	via       map[string]egress.Info // local proxy URL → its exit
+	proxied   []string               // Proxy calls
+}
+
+func (f *fakeProber) Proxy(_ context.Context, proxyURL string) (egress.Info, error) {
+	f.proxied = append(f.proxied, proxyURL)
+	if info, ok := f.via[proxyURL]; ok {
+		return info, nil
+	}
+	return egress.Info{}, errors.New("proxy unreachable")
 }
 
 func (f *fakeProber) Visible(_ context.Context, dst netip.Addr) (egress.Info, error) {

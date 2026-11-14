@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ type fakeProbe struct {
 	calls   map[key]int
 	fail    map[int]error
 	country string
+	colo    string
 	pub4    netip.Addr
 	pub6    netip.Addr
 	block   chan struct{} // if non-nil, each probe waits for it (or ctx)
@@ -55,10 +57,11 @@ func newFakeProbe() *fakeProbe {
 	}
 }
 
-func (f *fakeProbe) probe(ctx context.Context, iface string, family int) (netip.Addr, string, string, error) {
+func (f *fakeProbe) probe(ctx context.Context, k key) (echo, error) {
 	f.mu.Lock()
-	f.calls[key{iface, family}]++
-	err := f.fail[family]
+	f.calls[k]++
+	err := f.fail[k.family]
+	country, colo := f.country, f.colo
 	f.mu.Unlock()
 	if f.started != nil {
 		f.started <- struct{}{}
@@ -67,22 +70,23 @@ func (f *fakeProbe) probe(ctx context.Context, iface string, family int) (netip.
 		select {
 		case <-f.block:
 		case <-ctx.Done():
-			return netip.Addr{}, "", "", ctx.Err()
+			return echo{}, ctx.Err()
 		}
 	}
 	if err != nil {
-		return netip.Addr{}, "", "", err
+		return echo{}, err
 	}
-	if family == 6 {
-		return f.pub6, f.country, "fake://provider", nil
+	pub := f.pub4
+	if k.family == 6 {
+		pub = f.pub6
 	}
-	return f.pub4, f.country, "fake://provider", nil
+	return echo{IP: pub, Country: country, Colo: colo, Provider: "https://www.cloudflare.com/cdn-cgi/trace"}, nil
 }
 
 func (f *fakeProbe) count(iface string, family int) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.calls[key{iface, family}]
+	return f.calls[ifaceKey(iface, family)]
 }
 
 func (f *fakeProbe) setFail(family int, err error) {
@@ -106,6 +110,10 @@ func newTestProber(t *testing.T, db geo.CountryDB, fp *fakeProbe) (*Prober, *fak
 	}, db)
 	p.now = clk.Now
 	p.probeFn = fp.probe
+	p.geoFn = func(context.Context, key, netip.Addr) []Opinion {
+		t.Error("geolocation services asked unexpectedly")
+		return nil
+	}
 	p.routeFn = func(dst netip.Addr) (string, netip.Addr, error) {
 		if familyOf(dst) == 4 {
 			return "test0", testLocal4, nil
@@ -130,9 +138,10 @@ func TestVisibleCacheTTL(t *testing.T) {
 	}
 	want := Info{
 		Interface: "test0", Family: 4, LocalIP: testLocal4, PublicIP: fp.pub4,
-		Country: "DE", CountrySource: "provider", ProviderCountry: "DE", Provider: "fake://provider", CheckedAt: clk.Now(),
+		Country: "DE", CountrySource: "provider", ProviderCountry: "DE", Provider: "https://www.cloudflare.com/cdn-cgi/trace", CheckedAt: clk.Now(),
+		Opinions: []Opinion{{Source: "cloudflare.com", Country: "DE"}},
 	}
-	if info != want {
+	if !reflect.DeepEqual(info, want) {
 		t.Fatalf("Visible = %+v, want %+v", info, want)
 	}
 
@@ -247,7 +256,7 @@ func TestVisibleSingleflight(t *testing.T) {
 	for i := range n {
 		wg.Go(func() { results[i], errs[i] = p.Visible(ctx, dst) })
 	}
-	waitFor(t, func() bool { return waiters(p, key{"test0", 4}) == n })
+	waitFor(t, func() bool { return waiters(p, ifaceKey("test0", 4)) == n })
 	close(fp.block)
 	wg.Wait()
 
@@ -266,7 +275,7 @@ func TestCancelledCallerDoesNotAffectOthers(t *testing.T) {
 	fp.block = make(chan struct{})
 	p, _ := newTestProber(t, nil, fp)
 	dst := netip.MustParseAddr("1.1.1.1")
-	k := key{"test0", 4}
+	k := ifaceKey("test0", 4)
 
 	actx, cancelA := context.WithCancel(t.Context())
 	aErr := make(chan error, 1)
@@ -379,9 +388,9 @@ func TestSnapshot(t *testing.T) {
 	got := p.Snapshot()
 	var keys []key
 	for _, i := range got {
-		keys = append(keys, key{i.Interface, i.Family})
+		keys = append(keys, ifaceKey(i.Interface, i.Family))
 	}
-	want := []key{{"en0", 4}, {"en0", 6}, {"utun4", 4}}
+	want := []key{ifaceKey("en0", 4), ifaceKey("en0", 6), ifaceKey("utun4", 4)}
 	if len(keys) != len(want) {
 		t.Fatalf("Snapshot keys = %v, want %v", keys, want)
 	}
@@ -440,7 +449,7 @@ func TestCountryPreferDB(t *testing.T) {
 	fp := newFakeProbe()
 	fp.country = "NL"
 	p, _ := newTestProber(t, fakeDB{pub: "GB"}, fp)
-	p.cfg.PreferDB = true
+	p.SetPrefer(PreferDB)
 	info, err := p.Visible(t.Context(), netip.MustParseAddr("1.1.1.1"))
 	if err != nil {
 		t.Fatal(err)
@@ -465,7 +474,7 @@ func TestSourceAndSourceCached(t *testing.T) {
 		t.Fatalf("Source = %+v", info)
 	}
 	cached, ok := p.SourceCached()
-	if !ok || cached != info {
+	if !ok || !reflect.DeepEqual(cached, info) {
 		t.Fatalf("SourceCached = %+v, %v; want %+v", cached, ok, info)
 	}
 	clk.Advance(time.Minute)

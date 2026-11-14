@@ -52,6 +52,9 @@ func (p *fakeProber) Source(context.Context) (egress.Info, error) {
 	return egress.Info{}, errors.New("unused")
 }
 func (p *fakeProber) SourceCached() (egress.Info, bool) { return egress.Info{}, false }
+func (p *fakeProber) Proxy(context.Context, string) (egress.Info, error) {
+	return egress.Info{}, errors.New("no proxy")
+}
 
 // fakePF records what the session asks pf to do.
 type fakePF struct {

@@ -57,11 +57,18 @@ log:
 geo:
   # Офлайн-база стран. Скачать: netgate geo-update
   mmdb: data/country.mmdb
-  # Базы геолокации часто расходятся для адресов VPN (например, офлайн-база говорит GB,
-  # а Cloudflare — NL). prefer: provider — страна по ответу сервиса (первым идёт Cloudflare,
-  # это ровно то, что видят сайты за Cloudflare: chatgpt.com, openai.com…); mmdb — по офлайн-базе.
-  prefer: provider
-  # strict: true — пропускать, только если обе страны (сервиса и базы) разрешены.
+  # Базы геолокации часто расходятся для адресов VPN: сервер в Амстердаме может числиться
+  # в NL, FR, BR и RO одновременно. Как выбирать страну:
+  #   location   — (по умолчанию) где сервер на самом деле: страна дата-центра Cloudflare,
+  #                в который пришёл запрос, если её подтверждает ещё хоть один источник
+  #                (Cloudflare, офлайн-база, 2ip.io, ipinfo.io, ifconfig.co, ip.sb); иначе — Cloudflare.
+  #                Подключение без VPN — всегда по Cloudflare.
+  #   cloudflare — ровно то, что видят сайты за Cloudflare (chatgpt.com, openai.com, claude.ai…).
+  #   mmdb       — по офлайн-базе.
+  # Значение provider из старых версий означает location.
+  prefer: location
+  # strict: true — пропускать, только если разрешены и выбранная страна, и страна по Cloudflare,
+  # и по офлайн-базе.
   strict: false
 
 egress:

@@ -41,9 +41,10 @@ func (f *fakeProber) Interface(_ context.Context, iface string, _ int) (egress.I
 	}
 	return f.isp, nil
 }
-func (f *fakeProber) Source(context.Context) (egress.Info, error) { return f.isp, nil }
-func (f *fakeProber) SourceCached() (egress.Info, bool)           { return f.isp, true }
-func (f *fakeProber) Snapshot() []egress.Info                     { return []egress.Info{f.vpn, f.isp} }
+func (f *fakeProber) Source(context.Context) (egress.Info, error)        { return f.isp, nil }
+func (f *fakeProber) SourceCached() (egress.Info, bool)                  { return f.isp, true }
+func (f *fakeProber) Proxy(context.Context, string) (egress.Info, error) { return f.vpn, nil }
+func (f *fakeProber) Snapshot() []egress.Info                            { return []egress.Info{f.vpn, f.isp} }
 
 type fakeResolver map[string][]netip.Addr
 

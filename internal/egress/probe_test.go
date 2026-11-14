@@ -167,19 +167,19 @@ func TestHTTPProbeLoopback(t *testing.T) {
 		ProbeTimeout: 2 * time.Second,
 		Logger:       slog.New(slog.DiscardHandler),
 	}, nil)
-	pub, cc, provider, err := p.httpProbe(t.Context(), lo, 4)
+	e, err := p.httpProbe(t.Context(), ifaceKey(lo, 4))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pub != netip.MustParseAddr("203.0.113.9") || cc != "SE" || provider != good.URL {
-		t.Fatalf("httpProbe = %v, %q, %q", pub, cc, provider)
+	if e.IP != netip.MustParseAddr("203.0.113.9") || e.Country != "SE" || e.Provider != good.URL {
+		t.Fatalf("httpProbe = %+v", e)
 	}
 	if gotUA != "netgate/0.1" || gotAccept != "application/json" {
 		t.Fatalf("headers: User-Agent %q, Accept %q", gotUA, gotAccept)
 	}
 
 	p.cfg.Providers = []string{bad.URL, wrongFamily.URL}
-	_, _, _, err = p.httpProbe(t.Context(), lo, 4)
+	_, err = p.httpProbe(t.Context(), ifaceKey(lo, 4))
 	if err == nil || !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "not an IPv4") {
 		t.Fatalf("all failing: err = %v", err)
 	}
@@ -201,7 +201,7 @@ func TestHTTPProbeRespectsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, _, _, err := p.httpProbe(ctx, lo, 4)
+	_, err := p.httpProbe(ctx, ifaceKey(lo, 4))
 	if err == nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("httpProbe err = %v after %v", err, time.Since(start))
 	}
@@ -209,7 +209,7 @@ func TestHTTPProbeRespectsContext(t *testing.T) {
 
 func TestHTTPProbeNoAddress(t *testing.T) {
 	p := New(Config{Logger: slog.New(slog.DiscardHandler)}, nil)
-	if _, _, _, err := p.httpProbe(t.Context(), "netgate-missing0", 4); err == nil {
+	if _, err := p.httpProbe(t.Context(), ifaceKey("netgate-missing0", 4)); err == nil {
 		t.Fatal("probe of missing interface succeeded")
 	}
 }
@@ -234,5 +234,9 @@ func TestRealNetwork(t *testing.T) {
 	t.Logf("Visible(%v) = %+v, err=%v", dst, info, err)
 	info, err = p.Source(ctx)
 	t.Logf("Source() = %+v, err=%v", info, err)
+	if px := os.Getenv("NETGATE_TEST_PROXY"); px != "" { // e.g. http://127.0.0.1:10809
+		info, err = p.Proxy(ctx, px)
+		t.Logf("Proxy(%s) = %+v, err=%v", px, info, err)
+	}
 	t.Logf("Snapshot() = %+v", p.Snapshot())
 }

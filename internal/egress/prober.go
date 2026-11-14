@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"netgate/internal/geo"
@@ -19,6 +23,14 @@ const (
 	defaultFailTTL       = 10 * time.Second
 	defaultProbeTimeout  = 5 * time.Second
 	defaultWatchInterval = 2 * time.Second
+
+	// Where an IP address is located rarely changes, so the geolocation
+	// services' opinions are remembered per address for a long time; only
+	// a new address (another VPN server) is looked up again.
+	geoCacheTTL     = 6 * time.Hour
+	geoFailTTL      = 2 * time.Minute
+	geoCacheMax     = 256
+	geoLookupBudget = 3 * time.Second
 )
 
 // defaultProviders: Cloudflare's trace endpoint first — it returns the
@@ -34,6 +46,17 @@ var defaultProviders = []string{
 	"https://api64.ipify.org?format=json",
 }
 
+// defaultGeoServices are asked where the caller is when the echo service and
+// the offline database do not confirm the country of the Cloudflare
+// datacenter that answered (see PreferLocation). Each returns the caller's
+// IP and ISO country code; they see the same address the echo service saw.
+var defaultGeoServices = []string{
+	"https://api.2ip.io/",
+	"https://ipinfo.io/json",
+	"https://ifconfig.co/json", // MaxMind GeoLite2
+	"https://api.ip.sb/geoip",
+}
+
 // Prober finds out which public IP and country a remote server sees for each
 // network interface, and caches the answers. It is safe for concurrent use.
 type Prober struct {
@@ -41,8 +64,11 @@ type Prober struct {
 	db  geo.CountryDB
 	log *slog.Logger
 
+	prefer atomic.Pointer[string] // PreferLocation, PreferProvider or PreferDB
+
 	// Seams replaced in tests.
-	probeFn     func(ctx context.Context, iface string, family int) (pub netip.Addr, country, provider string, err error)
+	probeFn     func(ctx context.Context, k key) (echo, error)
+	geoFn       func(ctx context.Context, k key, pub netip.Addr) []Opinion
 	routeFn     func(dst netip.Addr) (string, netip.Addr, error)
 	physicalFn  func(preferred string) (string, error)
 	fingerprint func() (string, error)
@@ -53,11 +79,29 @@ type Prober struct {
 	inflight map[key]*call
 	gen      uint64 // bumped by Invalidate; probes started before that are not cached
 	srcIface string // physical interface last resolved for Source
+	geoCache map[netip.Addr]geoEntry
 }
 
+// key is a path out of this machine: an interface and IP family, or a local
+// proxy (proxy is its URL, iface a display name and family 0).
 type key struct {
 	iface  string
 	family int
+	proxy  string
+}
+
+func ifaceKey(iface string, family int) key { return key{iface: iface, family: family} }
+
+func (k key) String() string {
+	if k.proxy != "" {
+		return k.iface
+	}
+	return fmt.Sprintf("%s/IPv%d", k.iface, k.family)
+}
+
+type geoEntry struct {
+	ops     []Opinion
+	expires time.Time
 }
 
 type entry struct {
@@ -97,6 +141,10 @@ func New(cfg Config, db geo.CountryDB) *Prober {
 		cfg.Providers = defaultProviders
 	}
 	cfg.Providers = slices.Clone(cfg.Providers)
+	if cfg.GeoServices == nil {
+		cfg.GeoServices = defaultGeoServices
+	}
+	cfg.GeoServices = slices.Clone(cfg.GeoServices)
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -110,10 +158,27 @@ func New(cfg Config, db geo.CountryDB) *Prober {
 		now:         time.Now,
 		cache:       make(map[key]entry),
 		inflight:    make(map[key]*call),
+		geoCache:    make(map[netip.Addr]geoEntry),
 	}
 	p.probeFn = p.httpProbe
+	p.geoFn = p.geoOpinions
+	p.SetPrefer(cfg.Prefer)
 	return p
 }
+
+// SetPrefer changes how the country is chosen when sources disagree
+// (PreferLocation, PreferProvider or PreferDB; anything else means
+// PreferLocation). Cached answers are dropped when it changes.
+func (p *Prober) SetPrefer(mode string) {
+	if mode != PreferProvider && mode != PreferDB {
+		mode = PreferLocation
+	}
+	if old := p.prefer.Swap(&mode); old != nil && *old != mode {
+		p.Invalidate()
+	}
+}
+
+func (p *Prober) preferMode() string { return *p.prefer.Load() }
 
 // Visible returns what a server at dst sees when we connect to it: the
 // interface the routing table picks for dst, plus that interface's public IP
@@ -128,7 +193,7 @@ func (p *Prober) Visible(ctx context.Context, dst netip.Addr) (Info, error) {
 		return Info{}, err
 	}
 	fam := familyOf(dst)
-	info, err := p.lookup(ctx, key{iface, fam}, false)
+	info, err := p.lookup(ctx, ifaceKey(iface, fam), false)
 	if err == nil {
 		info.LocalIP = local // the source address the kernel picked for dst
 		return info, nil
@@ -136,7 +201,7 @@ func (p *Prober) Visible(ctx context.Context, dst netip.Addr) (Info, error) {
 	if fam != 6 || ctx.Err() != nil {
 		return Info{}, err
 	}
-	info, err4 := p.lookup(ctx, key{iface, 4}, false)
+	info, err4 := p.lookup(ctx, ifaceKey(iface, 4), false)
 	if err4 != nil {
 		return Info{}, fmt.Errorf("%w; IPv4 fallback: %w", err, err4)
 	}
@@ -150,11 +215,11 @@ func (p *Prober) Interface(ctx context.Context, iface string, family int) (Info,
 	if family != 4 && family != 6 {
 		return Info{}, fmt.Errorf("egress: invalid family %d", family)
 	}
-	info, err := p.lookup(ctx, key{iface, family}, false)
+	info, err := p.lookup(ctx, ifaceKey(iface, family), false)
 	if err == nil || family == 4 || ctx.Err() != nil {
 		return info, err
 	}
-	info, err4 := p.lookup(ctx, key{iface, 4}, false)
+	info, err4 := p.lookup(ctx, ifaceKey(iface, 4), false)
 	if err4 != nil {
 		return Info{}, fmt.Errorf("%w; IPv4 fallback: %w", err, err4)
 	}
@@ -168,7 +233,18 @@ func (p *Prober) Source(ctx context.Context) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	return p.lookup(ctx, key{iface, 4}, false)
+	return p.lookup(ctx, ifaceKey(iface, 4), false)
+}
+
+// Proxy returns what servers see for traffic that a local proxy (a VPN app
+// in "system proxy" mode) relays, by asking the echo services through it.
+// proxyURL is "http://127.0.0.1:10809" or "socks5://127.0.0.1:10808".
+func (p *Prober) Proxy(ctx context.Context, proxyURL string) (Info, error) {
+	u, err := url.Parse(proxyURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "socks5") {
+		return Info{}, fmt.Errorf("egress: invalid proxy %q", proxyURL)
+	}
+	return p.lookup(ctx, key{iface: "proxy " + u.Host, proxy: proxyURL}, false)
 }
 
 // SourceCached returns the cached result of Source, if a fresh successful one
@@ -179,7 +255,7 @@ func (p *Prober) SourceCached() (Info, bool) {
 	if p.srcIface == "" {
 		return Info{}, false
 	}
-	e, ok := p.cache[key{p.srcIface, 4}]
+	e, ok := p.cache[ifaceKey(p.srcIface, 4)]
 	if !ok || e.err != nil || !p.now().Before(e.expires) {
 		return Info{}, false
 	}
@@ -277,7 +353,7 @@ func (p *Prober) refreshSource(ctx context.Context) {
 		p.log.Warn("egress: cannot determine physical interface", "err", err)
 		return
 	}
-	_, _ = p.lookup(ctx, key{iface, 4}, true) // the result lands in the cache
+	_, _ = p.lookup(ctx, ifaceKey(iface, 4), true) // the result lands in the cache
 }
 
 func (p *Prober) sourceInterface() (string, error) {
@@ -367,41 +443,147 @@ func (p *Prober) store(k key, info Info, err error) {
 // probe runs probeFn for k and resolves the country of the answer.
 func (p *Prober) probe(ctx context.Context, k key) (Info, error) {
 	start := time.Now()
-	pub, provCC, provider, err := p.probeFn(ctx, k.iface, k.family)
+	e, err := p.probeFn(ctx, k)
 	if err != nil {
-		p.log.Debug("egress probe failed", "iface", k.iface, "family", k.family, "err", err)
+		p.log.Debug("egress probe failed", "path", k.String(), "err", err)
 		return Info{}, err
 	}
 	info := Info{
 		Interface: k.iface,
 		Family:    k.family,
-		LocalIP:   localAddr(k.iface, k.family),
-		PublicIP:  pub,
-		Provider:  provider,
+		PublicIP:  e.IP,
+		Provider:  e.Provider,
+		Colo:      e.Colo,
 		CheckedAt: p.now(),
 
-		ProviderCountry: provCC,
+		ProviderCountry: e.Country,
+	}
+	if k.proxy != "" {
+		info.Family = familyOf(e.IP)
+		if u, err := url.Parse(k.proxy); err == nil {
+			info.Via = u.Host
+		}
+	} else {
+		info.LocalIP = localAddr(k.iface, k.family)
+	}
+	if e.Country != "" {
+		info.Opinions = append(info.Opinions, Opinion{Source: serviceName(e.Provider), Country: e.Country})
 	}
 	if p.db != nil {
-		if cc, ok := p.db.Country(pub); ok && cc != "" {
+		if cc, ok := p.db.Country(e.IP); ok && cc != "" {
 			info.DBCountry = cc
+			info.Opinions = append(info.Opinions, Opinion{Source: "mmdb", Country: cc})
 		}
 	}
-	first, second := [2]string{info.ProviderCountry, "provider"}, [2]string{info.DBCountry, "mmdb"}
-	if p.cfg.PreferDB {
-		first, second = second, first
+	mode := p.preferMode()
+	if mode == PreferLocation && p.isPhysical(k) {
+		// A datacenter locates servers, not home connections: residential
+		// ISPs often reach Cloudflare abroad (Russia via Stockholm), and
+		// asking more services would hand them the real address.
+		mode = PreferProvider
 	}
-	for _, c := range [][2]string{first, second} {
-		if c[0] != "" {
-			info.Country, info.CountrySource = c[0], c[1]
-			break
+	if located := coloCountry(e.Colo); located != "" {
+		info.Opinions = append(info.Opinions, Opinion{Source: "colo", Country: located, Detail: e.Colo})
+		if mode == PreferLocation && !confirms(info.Opinions, located) {
+			info.Opinions = append(info.Opinions, p.cachedGeo(ctx, k, e.IP)...)
 		}
 	}
+	info.Country, info.CountrySource = chooseCountry(mode, info)
 	p.log.Debug("egress probe",
-		"iface", k.iface, "family", k.family, "public_ip", pub,
-		"country", info.Country, "country_source", info.CountrySource,
-		"provider", provider, "took", time.Since(start).Round(time.Millisecond))
+		"path", k.String(), "public_ip", e.IP,
+		"country", info.Country, "country_source", info.CountrySource, "colo", e.Colo,
+		"opinions", fmtOpinions(info.Opinions),
+		"provider", e.Provider, "took", time.Since(start).Round(time.Millisecond))
 	return info, nil
+}
+
+// isPhysical reports whether k leaves through the physical interface, i.e.
+// outside any VPN tunnel or proxy.
+func (p *Prober) isPhysical(k key) bool {
+	if k.proxy != "" {
+		return false
+	}
+	p.mu.Lock()
+	phys := p.srcIface
+	p.mu.Unlock()
+	if phys == "" {
+		var err error
+		if phys, err = p.sourceInterface(); err != nil {
+			return false
+		}
+	}
+	return k.iface == phys
+}
+
+// chooseCountry picks the country used for checks and says how.
+func chooseCountry(mode string, info Info) (country, source string) {
+	if mode == PreferLocation {
+		for _, o := range info.Opinions {
+			if o.Source == "colo" && confirms(info.Opinions, o.Country) {
+				return o.Country, PreferLocation
+			}
+		}
+	}
+	order := [][2]string{{info.ProviderCountry, PreferProvider}, {info.DBCountry, PreferDB}}
+	if mode == PreferDB {
+		order[0], order[1] = order[1], order[0]
+	}
+	for _, c := range order {
+		if c[0] != "" {
+			return c[0], c[1]
+		}
+	}
+	return "", ""
+}
+
+// confirms reports whether a geolocation source other than the datacenter
+// itself places the address in country.
+func confirms(ops []Opinion, country string) bool {
+	return slices.ContainsFunc(ops, func(o Opinion) bool { return o.Source != "colo" && o.Country == country })
+}
+
+// cachedGeo returns the geolocation services' opinions about pub, asking
+// them through k unless a recent answer is cached.
+func (p *Prober) cachedGeo(ctx context.Context, k key, pub netip.Addr) []Opinion {
+	p.mu.Lock()
+	if e, ok := p.geoCache[pub]; ok && p.now().Before(e.expires) {
+		p.mu.Unlock()
+		return e.ops
+	}
+	p.mu.Unlock()
+
+	gctx, cancel := context.WithTimeout(ctx, min(p.cfg.ProbeTimeout, geoLookupBudget))
+	defer cancel()
+	ops := p.geoFn(gctx, k, pub)
+	if ctx.Err() != nil {
+		return ops // abandoned: says nothing about the services
+	}
+	ttl := geoCacheTTL
+	if len(ops) == 0 {
+		ttl = geoFailTTL
+	}
+	p.mu.Lock()
+	now := p.now()
+	if len(p.geoCache) >= geoCacheMax {
+		maps.DeleteFunc(p.geoCache, func(_ netip.Addr, e geoEntry) bool { return !now.Before(e.expires) })
+		for ip := range p.geoCache { // still full: drop arbitrary entries
+			if len(p.geoCache) < geoCacheMax {
+				break
+			}
+			delete(p.geoCache, ip)
+		}
+	}
+	p.geoCache[pub] = geoEntry{ops: ops, expires: now.Add(ttl)}
+	p.mu.Unlock()
+	return ops
+}
+
+func fmtOpinions(ops []Opinion) string {
+	parts := make([]string, len(ops))
+	for i, o := range ops {
+		parts[i] = o.Source + "=" + o.Country
+	}
+	return strings.Join(parts, " ")
 }
 
 func familyOf(a netip.Addr) int {

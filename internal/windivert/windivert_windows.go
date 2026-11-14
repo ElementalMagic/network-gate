@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -242,6 +245,12 @@ func (b *Backend) Run(ctx context.Context) error {
 	defer b.active.Store(false)
 	b.log.Info("windivert: intercepting outgoing TCP/UDP of all programs", "driver", driver, "dll", path)
 
+	var watchers sync.WaitGroup
+	defer watchers.Wait()
+	pctx, stopWatchers := context.WithCancel(ctx)
+	defer stopWatchers() // runs before watchers.Wait
+	watchers.Go(func() { b.watchLocalProxies(pctx, dll) })
+
 	done := make(chan error, 1)
 	go func() { done <- b.serve(ctx, h) }()
 	select {
@@ -266,6 +275,94 @@ func (b *Backend) Run(ctx context.Context) error {
 		return b.fail(err)
 	}
 	return nil
+}
+
+// proxyWatchInterval: how often the system proxy settings are re-read.
+const proxyWatchInterval = 3 * time.Second
+
+// watchLocalProxies keeps a second handle open for connections to the local
+// proxies in the system proxy settings, reopening it whenever they change,
+// until ctx is done.
+func (b *Backend) watchLocalProxies(ctx context.Context, dll *DLL) {
+	if b.localProxies == nil {
+		return
+	}
+	var cur []uint16
+	var lastErr string
+	stop := func() {}
+	defer func() { stop() }()
+	t := time.NewTicker(proxyWatchInterval)
+	defer t.Stop()
+	for {
+		list := b.localProxies()
+		addrs := make([]netip.AddrPort, len(list))
+		names := make([]string, len(list))
+		for i, p := range list {
+			addrs[i], names[i] = p.Addr, p.String()
+		}
+		if ports := proxyPorts(addrs, nil); !slices.Equal(ports, cur) {
+			stop()
+			stop, cur = func() {}, ports
+			if len(ports) == 0 {
+				b.setProxies(nil, "")
+				b.log.Info("windivert: no local proxy in the system proxy settings any more")
+			} else if s, err := b.startProxySession(ctx, dll, ports); err != nil {
+				if err.Error() != lastErr { // retried every tick; logged once
+					b.log.Error("windivert: cannot inspect connections to local proxies", "proxies", strings.Join(names, ", "), "err", err)
+				}
+				lastErr = err.Error()
+				b.setProxies(names, lastErr)
+				cur = nil // try again on the next tick
+			} else {
+				stop, lastErr = s, ""
+				b.setProxies(names, "")
+				b.log.Info("windivert: checking connections programs make through local proxies (system proxy of a VPN app)",
+					"proxies", strings.Join(names, ", "))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// startProxySession opens a handle for the ports and serves it; the returned
+// function shuts it down, lets everything held through and closes it.
+func (b *Backend) startProxySession(ctx context.Context, dll *DLL, ports []uint16) (func(), error) {
+	h, err := dll.Open(proxyFilter(ports), LayerNetwork, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	s := newProxySession(h, ports, b.proxyTable)
+	done := make(chan error, 1)
+	go func() { done <- b.serveProxy(ctx, s) }()
+	return func() {
+		if err := h.Shutdown(ShutdownRecv); err != nil {
+			b.log.Warn("windivert: local proxy handle shutdown failed", "err", err)
+		}
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(shutdownGrace):
+			b.log.Warn("windivert: local proxy receive loop still blocked after WinDivertShutdown; cancelling its read")
+			if cerr := h.cancelIO(); cerr != nil {
+				b.log.Warn("windivert: CancelIoEx failed", "err", cerr)
+			}
+			err = <-done
+		}
+		if err != nil && ctx.Err() == nil {
+			b.log.Warn("windivert: local proxy handle stopped", "ports", fmtPorts(ports), "err", err)
+		}
+		h.Close()
+	}, nil
+}
+
+func (b *Backend) setProxies(names []string, err string) {
+	b.mu.Lock()
+	b.proxies, b.proxyErr = names, err
+	b.mu.Unlock()
 }
 
 func (b *Backend) libraryPath() (string, error) {

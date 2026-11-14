@@ -24,7 +24,7 @@ import (
 	"netgate/internal/webui"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func cmdRun(args []string) error {
 	fs, cfgPath := newFlags("run")
@@ -89,7 +89,11 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 	warmer := &warmup.Warmer{Config: a.engine.Config, DNS: a.engine.DNS(), Resolver: net.DefaultResolver, Logger: a.log}
 	go warmer.Run(ctx)
 	go a.prober.Run(ctx)
-	go a.watchConfig(ctx, cfgPath, func() { reloadFirewall(); warmer.Kick() })
+	go a.watchConfig(ctx, cfgPath, func() {
+		a.prober.SetPrefer(proberPrefer(a.engine.Config()))
+		reloadFirewall()
+		warmer.Kick()
+	})
 	a.engine.OnPauseChange(reloadFirewall)
 	go a.watchDefaultRoute(ctx)
 
@@ -221,7 +225,7 @@ func (a *app) watchConfig(ctx context.Context, path string, onReload func()) {
 			}
 			a.engine.Update(cfg)
 			onReload()
-			a.log.Info("config reloaded (listen/ui/egress/geo/log/firewall.enabled changes need a restart)", "rules", len(cfg.Rules))
+			a.log.Info("config reloaded (listen/ui/egress/geo.mmdb/log/firewall.enabled changes need a restart)", "rules", len(cfg.Rules))
 		}
 	}
 }

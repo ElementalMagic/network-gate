@@ -33,15 +33,18 @@ const KIND = { visible: 'видимая', source: 'реальная' };
 
 const capitalize = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
+// "proxy 127.0.0.1:10809" is a VPN app's local proxy, not an interface.
+const via = (ifc) => ifc.replace(/^proxy /, 'прокси ');
+
 const REASONS = [
   [/\b(visible|source) country ([A-Z]{2}) \(([^()]*?) via ([^()]*?)\) is not in \[([^\]]*)\]/g,
-    (_, k, cc, ip, ifc, list) => `${KIND[k]} страна ${cc} (${ip} через ${ifc}) не входит в [${list}]`],
+    (_, k, cc, ip, ifc, list) => `${KIND[k]} страна ${cc} (${ip} через ${via(ifc)}) не входит в [${list}]`],
   [/\b(visible|source) country ([A-Z]{2}) \(([^()]*?) via ([^()]*?)\) is allowed/g,
-    (_, k, cc, ip, ifc) => `${KIND[k]} страна ${cc} (${ip} через ${ifc}) разрешена`],
-  [/\b(visible|source) country is ([A-Z]{2}) by (\S+) but ([A-Z]{2}) by the IP service \(([^()]*?) via ([^()]*?)\); geo\.strict requires both in \[([^\]]*)\]/g,
-    (_, k, a, src, b, ip, ifc, list) => `${KIND[k]} страна по ${src === 'mmdb' ? 'офлайн-базе' : src} — ${a}, а по сервису определения IP — ${b} (${ip} через ${ifc}); geo.strict требует, чтобы обе были в [${list}]`],
+    (_, k, cc, ip, ifc) => `${KIND[k]} страна ${cc} (${ip} через ${via(ifc)}) разрешена`],
+  [/\b(visible|source) country is (\S+) by the IP service but (\S+) by the offline database \(([^()]*?) via ([^()]*?)\); geo\.strict requires both in \[([^\]]*)\]/g,
+    (_, k, svc, db, ip, ifc, list) => `${KIND[k]} страна по сервису определения IP — ${svc}, по офлайн-базе — ${db} (${ip} через ${via(ifc)}); строгая геолокация требует, чтобы обе были в [${list}]`],
   [/\b(visible|source) country unknown \(([^()]*?) via ([^()]*?)\)/g,
-    (_, k, ip, ifc) => `${KIND[k]} страна не определена (${ip} через ${ifc})`],
+    (_, k, ip, ifc) => `${KIND[k]} страна не определена (${ip} через ${via(ifc)})`],
   [/\b(visible|source) country unknown/g, (_, k) => `${KIND[k]} страна не определена`],
   [/, allowed by on_unknown_country/g, ', пропущено по настройке on_unknown_country'],
   [/\ballowed by rule /g, 'разрешено правилом '],
@@ -53,6 +56,7 @@ const REASONS = [
   [/ \((\d+) of (\d+) addresses blocked\)/g, ' (заблокировано адресов: $1 из $2)'],
   [/\bno such host\b/g, 'такого домена нет'],
   [/\bno addresses for /g, 'нет адресов для '],
+  [/\bverdict changed for an open connection: /g, 'решение изменилось для открытого соединения: '],
 ];
 
 export function reason(text) {

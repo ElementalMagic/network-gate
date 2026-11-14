@@ -12,19 +12,46 @@ export function mount(el) {
   render();
 }
 
-function sourceLabel(info) {
-  if (info.country_source === 'mmdb') return 'офлайн-база';
-  if (info.country_source === 'provider') return 'сервис определения IP';
-  return info.country_source || '—';
-}
-
 function providerHost(url) {
   try { return new URL(url).host; } catch { return url || ''; }
 }
 
+const isCloudflare = (url) => /(^|\.)cloudflare\.com$/.test(providerHost(url));
+
+function sourceLabel(info) {
+  if (info.country_source === 'location') return `местоположение сервера (дата-центр Cloudflare ${info.colo || '?'})`;
+  if (info.country_source === 'mmdb') return 'офлайн-база';
+  if (info.country_source === 'provider') return isCloudflare(info.provider) ? 'Cloudflare' : 'сервис определения IP';
+  return info.country_source || '—';
+}
+
+// Names of the geolocation sources in egress.Info.opinions.
+const OPINION = {
+  'cloudflare.com': 'Cloudflare', mmdb: 'офлайн-база', 'ifconfig.co': 'MaxMind', '2ip.io': '2ip.io',
+  'ipinfo.io': 'ipinfo.io', 'ip.sb': 'ip.sb',
+};
+
+// opinions lists what every geolocation source says, so a disagreement
+// (common for VPN addresses) is visible at a glance.
+function opinions(info) {
+  const list = (info.opinions || []).filter((o) => o.source !== 'colo');
+  if (list.length < 2 && info.country_source !== 'location') return null;
+  return h('div', { class: 'muted small' },
+    list.map((o, i) => [i ? ' · ' : '', h('span', { title: countryName(o.country) }, `${OPINION[o.source] || o.source} ${o.country}`)]));
+}
+
+const GEO_PREFER = { location: 'местоположению сервера', cloudflare: 'Cloudflare', mmdb: 'офлайн-базе' };
+
 const family = (f) => (f === 6 ? 'IPv6' : f === 4 ? 'IPv4' : '');
 
 function disagreement(info) {
+  const cf = info.provider_country;
+  if (info.country_source === 'location' && cf && cf !== info.country && isCloudflare(info.provider)) {
+    return h('span', {
+      class: 'disagree',
+      title: `Сервер находится в стране ${countryName(info.country)}: до него ближе всего дата-центр Cloudflare ${info.colo}, и это подтверждают другие базы. Но в базе самого Cloudflare адрес записан как ${countryName(cf)}: так его видят ChatGPT, OpenAI, Claude и другие сайты за Cloudflare. Если важно именно это, в настройках выберите «Страна определяется по: Cloudflare».`,
+    }, `Cloudflare: ${cf}`);
+  }
   const svc = info.provider_country, db = info.db_country;
   if (!svc || !db || svc === db) return null;
   return h('span', {
@@ -43,7 +70,7 @@ function locator(st) {
         h('dl', null,
           h('dt', null, 'Внешний IP'), h('dd', { class: 'mono' }, src.public_ip || '—'),
           h('dt', null, 'Интерфейс'), h('dd', null, h('span', { class: 'mono' }, src.interface || '—'), ' ', family(src.family)),
-          h('dt', null, 'Страна по данным'), h('dd', null, sourceLabel(src)),
+          h('dt', null, 'Страна по данным'), h('dd', null, sourceLabel(src), opinions(src)),
           h('dt', null, 'Проверено'), h('dd', { title: fmtDateTime(src.checked_at) }, relTime(src.checked_at) || '—')),
       ]
       : [
@@ -61,6 +88,7 @@ function locator(st) {
     h('dl', null,
       h('dt', null, 'Адреса вне правил'), h('dd', null, DEFAULT_ACTION[st.default_action] || st.default_action),
       h('dt', null, 'Страна не определена'), h('dd', null, st.on_unknown_country === 'allow' ? 'пропускать' : 'блокировать'),
+      h('dt', null, 'Страна определяется по'), h('dd', null, GEO_PREFER[st.geo_prefer] || st.geo_prefer || '—'),
       h('dt', null, 'Строгая геолокация'), h('dd', null, st.geo_strict ? 'включена' : 'выключена'),
       h('dt', null, 'Правила'), h('dd', null, h('a', { href: '#rules' }, `${st.rule_count} ${plural(st.rule_count, 'правило', 'правила', 'правил')}`))));
 
@@ -77,16 +105,19 @@ function interfaces(st) {
         h('th', null, 'Интерфейс'), h('th', null, 'Локальный адрес'), h('th', null, 'Внешний IP'),
         h('th', null, 'Страна'), h('th', null, 'Страна по данным'), h('th', null, 'Проверено'))),
       h('tbody', null, list.map((i) => h('tr', null,
-        h('td', null, h('span', { class: 'mono' }, i.interface), ' ', h('span', { class: 'muted small' }, family(i.family))),
-        h('td', { class: 'mono' }, i.local_ip || '—'),
+        i.via
+          ? h('td', { title: 'Локальный прокси VPN-приложения («системный прокси»): браузеры отправляют соединения в него, а не напрямую' },
+            'прокси ', h('span', { class: 'mono' }, i.via))
+          : h('td', null, h('span', { class: 'mono' }, i.interface), ' ', h('span', { class: 'muted small' }, family(i.family))),
+        h('td', { class: 'mono' }, i.via ? '—' : i.local_ip || '—'),
         h('td', { class: 'mono' }, i.public_ip || '—'),
         h('td', null, country(i.country, expected), disagreement(i)),
-        h('td', { class: 'small' }, sourceLabel(i), i.provider ? h('div', { class: 'muted' }, providerHost(i.provider)) : null),
+        h('td', { class: 'small' }, sourceLabel(i), opinions(i)),
         h('td', { class: 'small nowrap', title: fmtDateTime(i.checked_at) }, relTime(i.checked_at)))))))
     : h('p', { class: 'empty' }, 'Данных пока нет: внешний IP интерфейса проверяется при первом соединении через него к наблюдаемому адресу.');
   return h('section', { class: 'panel' },
     h('div', { class: 'panel-head' }, h('h2', null, 'Что видят серверы'),
-      h('span', { class: 'muted' }, 'Внешний IP и страна для каждого интерфейса, через который шёл трафик. Зелёным отмечены разрешённые страны.')),
+      h('span', { class: 'muted' }, 'Внешний IP и страна для каждого интерфейса и локального прокси, через который шёл трафик. Зелёным отмечены разрешённые страны.')),
     body);
 }
 
@@ -95,7 +126,9 @@ const DETAIL_LABELS = {
   flows_decided: 'решений', flows_allowed: 'пропущено', flows_blocked: 'заблокировано',
   flows_tracked: 'потоков сейчас', rechecks: 'перепроверок', flows_cut: 'оборвано соединений',
   dns_answers: 'DNS-ответов', queue_drops: 'потерь очереди', send_errors: 'ошибок отправки',
-  driver_version: 'драйвер',
+  driver_version: 'драйвер', local_proxies: 'локальные прокси', proxied_decided: 'решений по соединениям через прокси',
+  proxied_blocked: 'заблокировано через прокси', proxied_reset: 'сброшено старых соединений через прокси',
+  proxied_tracked: 'соединений через прокси сейчас', local_proxy_error: 'ошибка перехвата прокси',
 };
 
 // detailView turns a backend's free-form status detail into readable lines:

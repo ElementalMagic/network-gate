@@ -29,6 +29,8 @@ import (
 type Prober interface {
 	Visible(ctx context.Context, dst netip.Addr) (egress.Info, error)
 	Interface(ctx context.Context, iface string, family int) (egress.Info, error)
+	// Proxy: what servers see for traffic relayed by a local proxy.
+	Proxy(ctx context.Context, proxyURL string) (egress.Info, error)
 	Source(ctx context.Context) (egress.Info, error)
 	SourceCached() (egress.Info, bool)
 }
@@ -83,6 +85,10 @@ type Request struct {
 	// Hosts are extra names known for an IP-literal Host (TLS SNI, DNS map).
 	Hosts   []string
 	Process *procinfo.Process // nil if unknown
+	// Via is the URL of a local proxy ("http://127.0.0.1:10809") the
+	// program asked to connect to Host: the destination sees the proxy's
+	// exit, so that is what the country check probes.
+	Via string
 }
 
 // TargetCheck is the country check result for one destination address.
@@ -128,6 +134,13 @@ type Flow struct {
 	Dst     netip.AddrPort
 	Hosts   []string // names known for Dst besides the DNS map (e.g. TLS SNI)
 	Process *procinfo.Process
+
+	// A flow to a local proxy (a VPN app in "system proxy" mode): Dst is
+	// the proxy, which was asked to connect to Host:Port.
+	Via        string // the proxy's URL, e.g. "http://127.0.0.1:10809"
+	Host       string
+	Port       uint16
+	ProxyProto string // "connect", "http", "socks5" or "socks4"
 }
 
 type FlowVerdict struct {
@@ -163,6 +176,12 @@ func flowRequest(f Flow) Request {
 	if f.Src.IsValid() {
 		req.Client = f.Src.String()
 	}
+	if f.Via != "" {
+		req.Host, req.Port, req.Via, req.Hosts = f.Host, f.Port, f.Via, nil
+		if f.ProxyProto != "" {
+			req.Proto = f.ProxyProto
+		}
+	}
 	return req
 }
 
@@ -189,7 +208,15 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 		ev.DecisionMs = float64(time.Since(start).Microseconds()) / 1000
 	}()
 
-	ips, dnsErr := e.resolve(ctx, host)
+	var ips []netip.Addr
+	var dnsErr error
+	if r.Via != "" {
+		// The proxy resolves the name itself; a local lookup only serves
+		// rules with addresses and must not block the connection.
+		ips = e.resolveQuietly(ctx, host, hasAddressRules(cfg))
+	} else {
+		ips, dnsErr = e.resolve(ctx, host)
+	}
 	names := []string{host}
 	if len(ips) == 1 && ips[0].String() == host {
 		// IP literal: learn which names it belongs to.
@@ -205,7 +232,9 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 			res.Reason = "dns lookup failed: " + dnsErr.Error()
 			return res
 		}
-		ev.DestIP = ips[0].String()
+		if len(ips) > 0 {
+			ev.DestIP = ips[0].String()
+		}
 		res.Allow, res.Targets, res.Reason = true, ips, "protection is paused"
 		return res
 	}
@@ -244,7 +273,9 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 		}
 		return res
 	}
-	ev.DestIP = ips[0].String()
+	if len(ips) > 0 {
+		ev.DestIP = ips[0].String()
+	}
 
 	switch action {
 	case config.ActionAllow:
@@ -253,24 +284,37 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 	case config.ActionBlock:
 		res.Reason = "blocked by " + ruleLabel(rule)
 	case config.ActionCheck:
-		for _, ip := range ips {
-			tc := e.checkTarget(ctx, cfg, ip, countries, check)
+		targets := ips
+		if r.Via != "" {
+			// Every address leaves through the same proxy exit.
+			targets = []netip.Addr{netip.Addr{}}
+			if len(ips) > 0 {
+				targets = ips[:1]
+			}
+		}
+		for _, ip := range targets {
+			tc := e.checkTarget(ctx, cfg, ip, r.Via, countries, check)
 			res.Checks = append(res.Checks, tc)
-			if tc.Pass {
+			if tc.Pass && ip.IsValid() {
 				res.Targets = append(res.Targets, ip)
 			}
 		}
+		if r.Via != "" && res.Checks[0].Pass {
+			res.Targets = ips
+		}
 		// Describe the first passing target, or the first failing one.
 		shown := res.Checks[0]
-		if len(res.Targets) > 0 {
+		if i := slices.IndexFunc(res.Checks, func(tc TargetCheck) bool { return tc.Pass }); i >= 0 {
 			res.Allow = true
-			shown = res.Checks[slices.IndexFunc(res.Checks, func(tc TargetCheck) bool { return tc.Pass })]
+			shown = res.Checks[i]
 		}
 		res.Reason = shown.Reason
-		if len(res.Targets) > 0 && len(res.Targets) < len(ips) {
+		if r.Via == "" && len(res.Targets) > 0 && len(res.Targets) < len(ips) {
 			res.Reason += fmt.Sprintf(" (%d of %d addresses blocked)", len(ips)-len(res.Targets), len(ips))
 		}
-		ev.DestIP = shown.IP.String()
+		if shown.IP.IsValid() {
+			ev.DestIP = shown.IP.String()
+		}
 		fillCountries(ev, shown.Visible, shown.Source)
 	}
 	return res
@@ -351,6 +395,45 @@ func (e *Engine) resolve(ctx context.Context, host string) ([]netip.Addr, error)
 	return out, nil
 }
 
+// resolveQuietly looks host up briefly (if lookup) for matching rules by
+// address; a name that does not resolve here (the proxy resolves it) yields
+// no addresses.
+func (e *Engine) resolveQuietly(ctx context.Context, host string, lookup bool) []netip.Addr {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}
+	}
+	if !lookup {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, quietResolveTimeout)
+	defer cancel()
+	ips, err := e.resolve(ctx, host)
+	if err != nil {
+		e.log.Debug("lookup for a proxied connection failed; matching by name only", "host", host, "err", err)
+		return nil
+	}
+	return ips
+}
+
+// hasAddressRules reports whether any rule lists IP addresses or ranges.
+func hasAddressRules(cfg *config.Config) bool {
+	return slices.ContainsFunc(cfg.Rules, func(r config.Rule) bool { return r.Matcher != nil && r.Matcher.HasPrefixes() })
+}
+
+// Lenient reports whether nothing is being enforced: protection is paused,
+// or no rule exists and default_action is allow. Backends then need not cut
+// connections they cannot check.
+func (e *Engine) Lenient() bool {
+	if e.PauseState().Paused {
+		return true
+	}
+	cfg := e.cfg.Load()
+	return len(cfg.Rules) == 0 && cfg.DefaultAction == config.ActionAllow
+}
+
+// quietResolveTimeout bounds resolveQuietly: proxied connections wait for it.
+const quietResolveTimeout = 1500 * time.Millisecond
+
 // match returns the first rule that applies to the program and matches any of
 // the destination names or addresses (nil if none), and the action to apply.
 func (e *Engine) match(cfg *config.Config, names []string, ips []netip.Addr, proc *procinfo.Process) (*config.Rule, string) {
@@ -373,12 +456,20 @@ func (e *Engine) match(cfg *config.Config, names []string, ips []netip.Addr, pro
 	return nil, cfg.DefaultAction
 }
 
-func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, countries []string, check string) TargetCheck {
+// checkTarget verifies the countries for one destination address; via is the
+// local proxy the connection goes through ("" for none), and then ip may be
+// unknown.
+func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, via string, countries []string, check string) TargetCheck {
 	tc := TargetCheck{IP: ip}
 	var visErr, srcErr error
 	if check == config.CheckVisible || check == config.CheckBoth {
 		var info egress.Info
-		if info, visErr = e.prober.Visible(ctx, ip); visErr == nil {
+		if via != "" {
+			info, visErr = e.prober.Proxy(ctx, via)
+		} else {
+			info, visErr = e.prober.Visible(ctx, ip)
+		}
+		if visErr == nil {
 			tc.Visible = &info
 		}
 	}
