@@ -357,9 +357,9 @@ export function appsField({ value, id = 'rule-apps', onChange = () => {} }) {
   // pf (macOS) sees addresses, not programs: rules for chosen programs
   // hold there only for what runs in `netgate shell`/`jail` or uses the proxy.
   const pfNote = h('div', { class: 'notice info apps-note', hidden: true },
-    'На macOS выбор программ действует для того, что запущено через ',
+    'Перенаправление программ выключено (firewall.disable_app_redirect), поэтому на macOS выбор программ действует только для того, что запущено через ',
     h('code', null, 'netgate shell'), ' / ', h('code', null, 'netgate jail'),
-    ', и для программ, настроенных на прокси netgate: брандмауэр pf различает адреса, но не программы. Правила без выбранных программ действуют на всё.');
+    ', и для программ, настроенных на прокси netgate.');
 
   function drawChips() {
     if (!apps.length) {
@@ -368,7 +368,9 @@ export function appsField({ value, id = 'rule-apps', onChange = () => {} }) {
       replace(chips, apps.map(chip));
     }
     const backends = (state.status && state.status.backends) || [];
-    pfNote.hidden = !apps.length || !backends.some((b) => b.name === 'pf' && b.active);
+    // pf alone cannot tell programs apart; the relay ("redirect") does it.
+    pfNote.hidden = !apps.length || !backends.some((b) => b.name === 'pf' && b.active)
+      || backends.some((b) => b.name === 'redirect' && b.active);
   }
 
   function sync() {

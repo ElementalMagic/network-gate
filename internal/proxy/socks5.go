@@ -149,9 +149,10 @@ func (h *session) socksReply(code byte, bnd net.Addr) error {
 
 func socksDialFailureCode(err error) byte {
 	switch {
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, errConnRefused):
 		return socksRepConnRefused
-	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH), errors.Is(err, errNoTargets):
+	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH),
+		errors.Is(err, errHostUnreach), errors.Is(err, errNetUnreach), errors.Is(err, errNoTargets):
 		return socksRepHostUnreachable
 	default:
 		return socksRepGeneralFailure

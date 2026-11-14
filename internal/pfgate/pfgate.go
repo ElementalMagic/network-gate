@@ -36,6 +36,9 @@ type Options struct {
 	// DryRun computes and logs the ruleset and table contents but never runs
 	// pfctl and never opens /dev/bpf.
 	DryRun bool
+	// Redirect sends user TCP of rules limited to apps to netgate's relay.
+	// Port 0: such rules are left to the proxy and the jail.
+	Redirect Redirect
 }
 
 // Backend is the pf enforcement backend. It implements backend.Backend.
@@ -101,17 +104,19 @@ func (b *Backend) Run(ctx context.Context) error {
 
 // status is what Status reports; it is written by the session.
 type status struct {
-	active    bool
-	err       string // current problem; cleared by the next successful sync
-	lastErr   string
-	lastErrAt time.Time
-	lastSync  time.Time
-	rules     []ruleStatus
-	ifaces    []ifaceStatus
-	skipped   []string
-	sniffing  []string
-	pflog     string
-	ruleset   string
+	active      bool
+	err         string // current problem; cleared by the next successful sync
+	lastErr     string
+	lastErrAt   time.Time
+	lastSync    time.Time
+	rules       []ruleStatus
+	ifaces      []ifaceStatus
+	skipped     []string
+	appRedirect string   // "off", "addresses" or "all"
+	appRules    []string // rules limited to apps enforced through the relay
+	sniffing    []string
+	pflog       string
+	ruleset     string
 }
 
 func (st *status) setErr(err error, now time.Time) {
@@ -151,6 +156,8 @@ func (b *Backend) Status() backend.Status {
 		"rules":         slices.Clone(st.rules),
 		"interfaces":    slices.Clone(st.ifaces),
 		"skipped_rules": slices.Clone(st.skipped),
+		"app_redirect":  st.appRedirect,
+		"app_rules":     slices.Clone(st.appRules),
 		"sniffing":      slices.Clone(st.sniffing),
 		"pflog":         st.pflog,
 		"ruleset":       st.ruleset,

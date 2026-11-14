@@ -73,7 +73,7 @@ func testView(t *testing.T) *view {
 	t.Helper()
 	specs, _ := selectRules(testConfig(t))
 	allowed := [][2][]string{{{"utun16"}, nil}, {}, {}}
-	_, refs := renderRuleset(specs, allowed)
+	_, refs := renderRuleset(specs, allowed, nil)
 	en0 := &egress.Info{Interface: "en0", Family: 4, Country: "RU", PublicIP: netip.MustParseAddr("95.2.2.2")}
 	return &view{
 		specs: specs, refs: refs,

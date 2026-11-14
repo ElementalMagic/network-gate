@@ -70,6 +70,10 @@ type FirewallConfig struct {
 	// it is blocked so they fall back to the system DNS, which netgate sees;
 	// otherwise a browser's lookups are invisible and domain rules can miss.
 	AllowBrowserDoH bool `yaml:"allow_browser_doh" json:"allow_browser_doh"`
+	// DisableAppRedirect (macOS) turns off sending user TCP of rules limited
+	// to apps through netgate; such rules then apply only to proxied and
+	// jailed programs, as pf itself cannot tell programs apart.
+	DisableAppRedirect bool `yaml:"disable_app_redirect,omitempty" json:"disable_app_redirect"`
 }
 
 // JailConfig controls `netgate jail`: programs started in the jail may reach

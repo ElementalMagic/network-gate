@@ -26,6 +26,7 @@ export const BACKEND = {
   proxy: 'Прокси (HTTP и SOCKS5)',
   pf: 'Брандмауэр pf',
   windivert: 'WinDivert',
+  redirect: 'Перенаправление программ',
 };
 
 const KIND = { visible: 'видимая', source: 'реальная' };

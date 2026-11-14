@@ -26,6 +26,11 @@ func (b *Backend) run(ctx context.Context) error {
 	if confErr == nil && !anchorEvaluated(string(conf), b.anchor) {
 		confErr = fmt.Errorf("%s does not evaluate anchor %q (the default file has `anchor \"com.apple/*\"`); restore it or choose an anchor it evaluates", pfConfPath, b.anchor)
 	}
+	if confErr == nil && b.opts.Redirect.Port != 0 && !anchorEvaluatedBy(string(conf), b.anchor, "rdr-anchor") {
+		b.log.Warn("pf: "+pfConfPath+" has no `rdr-anchor \"com.apple/*\"` (the default file has it), so connections cannot be redirected: rules limited to apps apply only to proxied and jailed programs",
+			"anchor", b.anchor)
+		b.opts.Redirect.Port = 0
+	}
 	if b.opts.DryRun {
 		if confErr != nil {
 			b.log.Warn("pf dry-run: a real run would fail", "err", confErr)

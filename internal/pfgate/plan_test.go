@@ -310,7 +310,7 @@ block drop out log quick to <ng_r2>
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, refs := renderRuleset(specs, tt.allowed)
+			got, refs := renderRuleset(specs, tt.allowed, nil)
 			if got != tt.want {
 				t.Errorf("ruleset:\n%s\nwant:\n%s", got, tt.want)
 			}
@@ -340,7 +340,7 @@ func TestRenderRulesetCommentSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	specs, _ := selectRules(cfg)
-	got, _ := renderRuleset(specs, nil)
+	got, _ := renderRuleset(specs, nil, nil)
 	if strings.Contains(got, "\npass out all") || strings.Contains(got, `\`) {
 		t.Errorf("rule name escaped its comment:\n%s", got)
 	}
@@ -456,5 +456,100 @@ func BenchmarkBuildTables(b *testing.B) {
 	}
 	for b.Loop() {
 		buildTables(static, learned)
+	}
+}
+
+func TestSelectAppRules(t *testing.T) {
+	cfg := testConfig(t)
+	p := selectAppRules(cfg)
+	if p.all || len(p.specs) != 1 || p.specs[0].Name != "terminal" || !slices.Equal(p.names, []string{"terminal"}) {
+		t.Fatalf("plan = %+v", p)
+	}
+	cfg.Rules = append(cfg.Rules, config.Rule{Name: "claude", Apps: []string{"claude"}, Countries: []string{"NL"}})
+	if err := cfg.Finalize(cfg.Path); err != nil {
+		t.Fatal(err)
+	}
+	if p := selectAppRules(cfg); !p.all || len(p.specs) != 1 || !slices.Equal(p.names, []string{"terminal", "claude"}) {
+		t.Fatalf("all-destinations plan = %+v", p)
+	}
+	// App rules never take addresses from the first-match tables.
+	specs, _ := selectRules(cfg)
+	for _, sp := range specs {
+		if len(sp.rule.Apps) > 0 {
+			t.Errorf("app rule %s among the address rules", sp.Name)
+		}
+	}
+}
+
+func TestAppEntries(t *testing.T) {
+	p := selectAppRules(testConfig(t)) // terminal: example.org
+	now := time.Now()
+	learned := map[string]map[netip.Addr]time.Time{
+		"example.org":     {netip.MustParseAddr("192.0.2.10"): now, netip.MustParseAddr("2001:db8::10"): now},
+		"www.example.org": {netip.MustParseAddr("192.0.2.11"): now},
+		"chatgpt.com":     {netip.MustParseAddr("104.18.32.47"): now},
+	}
+	got := appEntries(p.specs, learned)
+	if want := []string{"192.0.2.10", "192.0.2.11", "2001:db8::10"}; !slices.Equal(got, want) {
+		t.Errorf("entries = %v, want %v", got, want)
+	}
+}
+
+func TestRenderRedirect(t *testing.T) {
+	specs, _ := selectRules(testConfig(t))
+	rd := &redirectRules{Redirect: Redirect{Port: 51234, PortLo: 40000, PortHi: 41999}, Self: []netip.Addr{netip.MustParseAddr("198.18.0.1"), netip.MustParseAddr("192.168.1.10")}}
+	got, refs := renderRuleset(specs, nil, rd)
+	for _, want := range []string{
+		"table <ng_apps> persist\n",
+		"table <ng_self> const { 127.0.0.1, ::1, 192.168.1.10, 198.18.0.1 }\n",
+		"no rdr on lo0 proto tcp from any to <ng_self>\n",
+		"rdr on lo0 inet proto tcp from any to <ng_apps> -> 127.0.0.1 port 51234\n",
+		"rdr on lo0 inet6 proto tcp from any to <ng_apps> -> ::1 port 51234\n",
+		"pass in quick on lo0 reply-to (lo0 127.0.0.1) inet proto tcp from any to 127.0.0.1 port 51234 flags S/SA keep state\n",
+		"pass in quick on lo0 reply-to (lo0 ::1) inet6 proto tcp from any to ::1 port 51234 flags S/SA keep state\n",
+		"pass out quick proto tcp from any port 40000:41999 user 0 flags S/SA keep state\n",
+		"pass out quick on ! lo0 route-to (lo0 127.0.0.1) inet proto tcp from any to <ng_apps> user >= 501 flags S/SA keep state\n",
+		"block drop out quick on ! lo0 proto udp from any to <ng_apps> user >= 501\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("ruleset lacks %q:\n%s", want, got)
+		}
+	}
+	// pf.conf order: translation before filtering; redirect filters before
+	// the address rules, so an app rule's "allow" is not dropped by them.
+	if strings.Index(got, "rdr on") > strings.Index(got, "pass in") ||
+		strings.Index(got, "route-to") > strings.Index(got, "block drop out log quick") {
+		t.Errorf("wrong order:\n%s", got)
+	}
+	// refs still map filter rule numbers: 6 redirect rules, then the specs'.
+	_, plain := renderRuleset(specs, nil, nil)
+	if len(refs) != len(plain)+6 || refs[0].Spec != -1 || refs[6] != plain[0] {
+		t.Errorf("refs = %+v (plain %+v)", refs, plain)
+	}
+
+	rd.All = true
+	got, _ = renderRuleset(specs, nil, rd)
+	for _, want := range []string{
+		"rdr on lo0 inet proto tcp from any to any -> 127.0.0.1 port 51234\n",
+		"no rdr on lo0 proto tcp from any to <ng_lan>\n",
+		"route-to (lo0 ::1) inet6 proto tcp from any to ! <ng_lan> user >= 501",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("all-destinations ruleset lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "<ng_apps>") || strings.Contains(got, "proto udp") {
+		t.Errorf("all-destinations mode must not use <ng_apps> or drop UDP (VPN protocols):\n%s", got)
+	}
+}
+
+func TestRdrAnchorEvaluated(t *testing.T) {
+	def := "scrub-anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\nrdr-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\n"
+	if !anchorEvaluatedBy(def, "com.apple/netgate", "rdr-anchor") || !anchorEvaluated(def, "com.apple/netgate") {
+		t.Error("the default pf.conf evaluates both")
+	}
+	noRdr := "anchor \"com.apple/*\"\n# rdr-anchor \"com.apple/*\"\n"
+	if anchorEvaluatedBy(noRdr, "com.apple/netgate", "rdr-anchor") {
+		t.Error("a commented-out rdr-anchor counted")
 	}
 }

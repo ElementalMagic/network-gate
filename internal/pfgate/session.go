@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,8 @@ type session struct {
 	cfg          *config.Config
 	cgen         int
 	specs        []ruleSpec
+	apps         appPlan      // rules limited to apps, enforced through the relay
+	self         []netip.Addr // this machine's addresses (never redirected)
 	learned      map[string]map[netip.Addr]time.Time
 	cands        map[ifaceKey]string
 	verdicts     map[vkey]verdict
@@ -252,6 +255,16 @@ func (s *session) loadConfig() {
 	s.cgen++
 	specs, skipped := selectRules(cfg)
 	s.specs = specs
+	s.apps = appPlan{}
+	if s.b.opts.Redirect.Port != 0 && !cfg.Firewall.DisableAppRedirect && len(skipped) > 0 {
+		s.apps, skipped = selectAppRules(cfg), nil
+		mode := "addresses of the rules"
+		if s.apps.all {
+			mode = "all destinations (a rule has programs but no addresses)"
+		}
+		s.log.Info("pf: rules limited to apps: user TCP is sent through netgate's relay, which checks the program",
+			"rules", s.apps.names, "redirected", mode)
+	}
 	if len(skipped) > 0 {
 		s.log.Warn("pf: rules limited to apps cannot be enforced by pf (it does not know which program sent a packet); they apply to proxied and jailed traffic only",
 			"rules", skipped)
@@ -260,9 +273,34 @@ func (s *session) loadConfig() {
 		s.log.Warn("pf: default_action is not enforced by pf: blocking every unlisted destination would also cut the VPN client's own connection; only listed destinations are filtered",
 			"default_action", cfg.DefaultAction)
 	}
-	s.sink.setWatched(specs)
+	s.sink.setWatched(s.watchedSpecs())
 	s.refreshLearned(time.Now())
-	s.b.update(func(st *status) { st.skipped = skipped })
+	appMode, appRules := "off", s.apps.names
+	switch {
+	case s.apps.all:
+		appMode = "all"
+	case s.apps.active():
+		appMode = "addresses"
+	}
+	s.b.update(func(st *status) { st.skipped, st.appRedirect, st.appRules = skipped, appMode, appRules })
+}
+
+// watchedSpecs are the rules whose domains are learned from DNS: the
+// address rules and the rules limited to apps.
+func (s *session) watchedSpecs() []ruleSpec {
+	return append(slices.Clone(s.specs), s.apps.specs...)
+}
+
+func (s *session) watches(domain string) bool {
+	return ruleForDomain(s.specs, domain) >= 0 || ruleForDomain(s.apps.specs, domain) >= 0
+}
+
+// redirectRules is what the ruleset needs for rules limited to apps, or nil.
+func (s *session) redirectRules() *redirectRules {
+	if !s.apps.active() {
+		return nil
+	}
+	return &redirectRules{Redirect: s.b.opts.Redirect, All: s.apps.all, Self: s.self}
 }
 
 func (s *session) onConfig(ctx context.Context) {
@@ -281,6 +319,12 @@ func (s *session) scanInterfaces() bool {
 		s.log.Warn("pf: cannot list interfaces", "err", err)
 		return false
 	}
+	var self []netip.Addr
+	for _, ifi := range ifs {
+		self = append(self, ifi.Addrs...)
+	}
+	slices.SortFunc(self, netip.Addr.Compare)
+	s.self = slices.Compact(self)
 	cands := candidates(ifs)
 	if maps.Equal(cands, s.cands) {
 		return false
@@ -480,7 +524,7 @@ func (s *session) infos() map[ifaceKey]*egress.Info {
 // but a table must never be left empty by surprise.
 func (s *session) apply(ctx context.Context, forceTables bool) error {
 	allowed := s.allowed()
-	text, refs := renderRuleset(s.specs, allowed)
+	text, refs := renderRuleset(s.specs, allowed, s.redirectRules())
 	if s.eng.PauseState().Paused {
 		text = "# netgate: protection paused, nothing is filtered\n"
 	}
@@ -522,11 +566,23 @@ func (s *session) syncTables(ctx context.Context, force bool) error {
 	for i, sp := range s.specs {
 		static[i] = sp.prefixes
 	}
-	want := buildTables(static, assignLearned(s.specs, s.learned))
+	built := buildTables(static, assignLearned(s.specs, s.learned))
+	type wantTable struct {
+		name, rule string
+		tc         tableContent
+	}
+	want := make([]wantTable, 0, len(s.specs)+1)
+	for i, sp := range s.specs {
+		want = append(want, wantTable{sp.table, sp.Name, built[i]})
+	}
+	if s.apps.active() && !s.apps.all {
+		e := appEntries(s.apps.specs, s.learned)
+		want = append(want, wantTable{"ng_apps", strings.Join(s.apps.names, ","), tableContent{Entries: e, Count: len(e)}})
+	}
 	var errs []error
 	names := map[string]bool{}
-	for i, sp := range s.specs {
-		name, tc := sp.table, want[i]
+	for _, w := range want {
+		name, tc := w.name, w.tc
 		names[name] = true
 		cur, ok := s.tables[name]
 		var err error
@@ -536,7 +592,7 @@ func (s *session) syncTables(ctx context.Context, force bool) error {
 		case len(add) > 0:
 			err = s.h.pf.AddTable(ctx, name, add)
 			if err == nil {
-				s.log.Debug("pf: table extended", "table", name, "rule", sp.Name, "added", add)
+				s.log.Debug("pf: table extended", "table", name, "rule", w.rule, "added", add)
 			}
 		default:
 			continue
@@ -609,7 +665,7 @@ drain:
 }
 
 func (s *session) learn(u dnsUpdate, now time.Time) {
-	if ruleForDomain(s.specs, u.domain) < 0 {
+	if !s.watches(u.domain) {
 		return
 	}
 	m := s.learned[u.domain]
@@ -634,12 +690,12 @@ func (s *session) learn(u dnsUpdate, now time.Time) {
 func (s *session) refreshLearned(now time.Time) {
 	keep := max(learnedRetention, 2*s.resolveInterval())
 	for d, ips := range s.eng.DNS().Domains() {
-		if ruleForDomain(s.specs, d) >= 0 {
+		if s.watches(d) {
 			s.learn(dnsUpdate{domain: d, ips: ips}, now)
 		}
 	}
 	for d, m := range s.learned {
-		if ruleForDomain(s.specs, d) < 0 {
+		if !s.watches(d) {
 			delete(s.learned, d)
 			continue
 		}
@@ -656,7 +712,7 @@ func (s *session) startResolve(ctx context.Context) {
 		return
 	}
 	s.resolveBusy = true
-	domains, ttl, dns, r, log := resolvable(s.specs), 2*s.resolveInterval(), s.eng.DNS(), s.h.resolver, s.log
+	domains, ttl, dns, r, log := resolvable(s.watchedSpecs()), 2*s.resolveInterval(), s.eng.DNS(), s.h.resolver, s.log
 	s.spawn(func() {
 		ok := resolveDomains(ctx, r, dns, domains, ttl)
 		log.Debug("pf: resolved watched domains", "domains", len(domains), "resolved", ok)

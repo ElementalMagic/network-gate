@@ -96,7 +96,7 @@ type view struct {
 // spec finds the netgate rule a block belongs to: by pf rule number, or by
 // matching the destination like the policy engine does.
 func (v *view) spec(h pflogHdr, dst netip.Addr, names []string) (ruleSpec, bool) {
-	if n := int(h.SubruleNr); h.SubruleNr < uint32(len(v.refs)) && !v.refs[n].Pass {
+	if n := int(h.SubruleNr); h.SubruleNr < uint32(len(v.refs)) && !v.refs[n].Pass && v.refs[n].Spec >= 0 {
 		return v.specs[v.refs[n].Spec], true
 	}
 	for _, sp := range v.specs {

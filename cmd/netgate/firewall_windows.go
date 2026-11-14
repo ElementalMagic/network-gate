@@ -9,9 +9,9 @@ import (
 	"netgate/internal/windivert"
 )
 
-func newFirewall(a *app) (backend.Backend, func(), error) {
+func newFirewall(a *app) ([]backend.Backend, func(), error) {
 	warnSystemProxy(a)
-	return windivert.New(windivert.Options{Engine: a.engine, Logger: a.log}), func() {}, nil
+	return []backend.Backend{windivert.New(windivert.Options{Engine: a.engine, Logger: a.log})}, func() {}, nil
 }
 
 // warnSystemProxy: when a VPN app runs in "system proxy" mode, browsers send

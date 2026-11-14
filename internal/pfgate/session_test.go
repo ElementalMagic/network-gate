@@ -362,3 +362,51 @@ func TestSessionPause(t *testing.T) {
 	eng.Resume()
 	waitFor(t, "blocking rules again", func() bool { return strings.Contains(pf.rules(), "block drop out log quick") })
 }
+
+func TestSessionAppRedirect(t *testing.T) {
+	ip := netip.MustParseAddr
+	cfg := testConfig(t) // "terminal": apps [Terminal], example.org
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard, Redirect: Redirect{Port: 51234, PortLo: 40000, PortHi: 41999}})
+	utun := netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{ip("198.18.0.1")}}
+	nw := &fakeNet{}
+	nw.set(utun)
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{
+		pf: pf, interfaces: nw.list, watch: 10 * time.Millisecond, settle: 10 * time.Millisecond,
+		resolver: fakeResolver{"example.org": {ip("192.0.2.10")}},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, "redirect rules loaded", func() bool {
+		r := pf.rules()
+		return strings.Contains(r, "rdr on lo0 inet proto tcp from any to <ng_apps> -> 127.0.0.1 port 51234") &&
+			strings.Contains(r, "198.18.0.1")
+	})
+	waitFor(t, "app destinations resolved into <ng_apps>", func() bool { return pf.has("ng_apps", "192.0.2.10") })
+	eng.DNS().Add("cdn.example.org", []netip.Addr{ip("192.0.2.11")}, time.Minute)
+	waitFor(t, "sniffed app destination added", func() bool { return pf.has("ng_apps", "192.0.2.11") })
+	if pf.has("ng_r0", "192.0.2.10") || pf.has("ng_r2", "192.0.2.10") {
+		t.Error("app rule addresses leaked into an address rule's table")
+	}
+	st := b.Status()
+	if st.Detail["app_redirect"] != "addresses" || len(st.Detail["skipped_rules"].([]string)) != 0 ||
+		!slices.Equal(st.Detail["app_rules"].([]string), []string{"terminal"}) {
+		t.Errorf("status = %+v", st.Detail)
+	}
+
+	// Turned off in the config: back to "skipped".
+	cfg2 := testConfig(t)
+	cfg2.Firewall.DisableAppRedirect = true
+	eng.Update(cfg2)
+	b.Reload()
+	waitFor(t, "redirect removed", func() bool { return !strings.Contains(pf.rules(), "rdr on") })
+	if sk := b.Status().Detail["skipped_rules"].([]string); !slices.Equal(sk, []string{"terminal"}) {
+		t.Errorf("skipped = %v", sk)
+	}
+}

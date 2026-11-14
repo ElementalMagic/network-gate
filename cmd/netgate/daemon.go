@@ -62,7 +62,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		if err != nil {
 			a.log.Error("firewall backend unavailable; only the proxy enforces rules", "err", err)
 		} else {
-			backends = append(backends, fw)
+			backends = append(backends, fw...)
 			reloadFirewall = reload
 		}
 	} else {
