@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,16 @@ import (
 )
 
 const testLo, testHi = 47000, 47099
+
+// needSourcePorts skips tests whose upstream dials bind source ports in
+// [testLo, testHi]: Windows reserves port ranges (Hyper-V, WinNAT) and
+// refuses such binds. The relay itself only runs on macOS.
+func needSourcePorts(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the relay runs on macOS only; Windows may reserve the test source ports")
+	}
+}
 
 type fakeDecider struct {
 	allow    atomic.Bool
@@ -166,6 +177,7 @@ func expectClosed(t *testing.T, c net.Conn, d time.Duration) {
 }
 
 func TestRelayAllowed(t *testing.T) {
+	needSourcePorts(t)
 	up := newEcho(t)
 	e := start(t, to(up.addr()), true)
 	c := e.dial(t)
@@ -208,6 +220,7 @@ func TestRelayBlocked(t *testing.T) {
 }
 
 func TestRecheckCuts(t *testing.T) {
+	needSourcePorts(t)
 	old := recheckEvery
 	recheckEvery = 50 * time.Millisecond
 	t.Cleanup(func() { recheckEvery = old })
@@ -253,6 +266,7 @@ func TestLookupFailure(t *testing.T) {
 }
 
 func TestCancelClosesEverything(t *testing.T) {
+	needSourcePorts(t)
 	up := newEcho(t)
 	e := start(t, to(up.addr()), true)
 	c := e.dial(t)
@@ -274,6 +288,7 @@ func TestCancelClosesEverything(t *testing.T) {
 }
 
 func TestPortsRotate(t *testing.T) {
+	needSourcePorts(t)
 	up := newEcho(t)
 	e := start(t, to(up.addr()), true)
 	seen := map[uint16]bool{}
