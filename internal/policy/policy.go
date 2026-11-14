@@ -45,6 +45,7 @@ type Engine struct {
 	events *eventlog.Writer
 	log    *slog.Logger
 	dns    *dnsmap.Map
+	pause  pauser
 
 	Resolver Resolver
 	// ProcessLookup finds the process that owns a local socket endpoint; the
@@ -137,6 +138,24 @@ type FlowVerdict struct {
 
 // DecideFlow evaluates and records one flow from a packet-level backend.
 func (e *Engine) DecideFlow(ctx context.Context, f Flow) FlowVerdict {
+	res := e.Evaluate(ctx, flowRequest(f))
+	e.record(res.Event, res.Watched)
+	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
+}
+
+// RecheckFlow re-evaluates a flow that already has a verdict (backends call
+// it periodically for open connections). It records an event only when the
+// verdict changes, e.g. because the VPN now exits in another country.
+func (e *Engine) RecheckFlow(ctx context.Context, f Flow, wasAllowed bool) FlowVerdict {
+	res := e.Evaluate(ctx, flowRequest(f))
+	if res.Allow != wasAllowed && ctx.Err() == nil {
+		res.Event.Reason = "verdict changed for an open connection: " + res.Event.Reason
+		e.record(res.Event, true)
+	}
+	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
+}
+
+func flowRequest(f Flow) Request {
 	req := Request{
 		Backend: f.Backend, Proto: f.Proto, Host: f.Dst.Addr().Unmap().String(), Port: f.Dst.Port(),
 		Hosts: f.Hosts, Process: f.Process,
@@ -144,9 +163,7 @@ func (e *Engine) DecideFlow(ctx context.Context, f Flow) FlowVerdict {
 	if f.Src.IsValid() {
 		req.Client = f.Src.String()
 	}
-	res := e.Evaluate(ctx, req)
-	e.record(res.Event, res.Watched)
-	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
+	return req
 }
 
 // Evaluate computes the verdict without logging it.
@@ -182,8 +199,34 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 		}
 	}
 
+	if e.PauseState().Paused {
+		ev.Rule, ev.Action = "pause", config.ActionAllow
+		if dnsErr != nil {
+			res.Reason = "dns lookup failed: " + dnsErr.Error()
+			return res
+		}
+		ev.DestIP = ips[0].String()
+		res.Allow, res.Targets, res.Reason = true, ips, "protection is paused"
+		return res
+	}
+
+	if !cfg.Firewall.AllowBrowserDoH && isBrowser(r.Process) && isDoHEndpoint(names, ips, r.Port) {
+		ev.Rule, ev.Action, res.Watched = "browser-doh", config.ActionBlock, true
+		if len(ips) > 0 {
+			ev.DestIP = ips[0].String()
+		}
+		res.Reason = "browser's own DNS-over-HTTPS is blocked so it falls back to the system DNS netgate can see (firewall.allow_browser_doh)"
+		return res
+	}
+
 	rule, action := e.match(cfg, names, ips, r.Process)
 	ev.Action = action
+	if rule != nil && len(names) > 1 {
+		// Show the name the rule is about ("openai.com"), not a CDN alias.
+		if i := slices.IndexFunc(names, rule.Matcher.MatchHost); i >= 0 {
+			ev.Host = names[i]
+		}
+	}
 	countries, check := cfg.ExpectedCountries, config.CheckVisible
 	if rule != nil {
 		ev.Rule = rule.Name
@@ -376,10 +419,11 @@ func verdict(cfg *config.Config, countries []string, check string, vis *egress.I
 		case !slices.Contains(countries, info.Country):
 			pass = false
 			failed = append(failed, fmt.Sprintf("%s country %s (%s via %s) is not in [%s]", kind, info.Country, info.PublicIP, info.Interface, strings.Join(countries, ",")))
-		case cfg.Geo.Strict && info.ProviderCountry != "" && !slices.Contains(countries, info.ProviderCountry):
+		case cfg.Geo.Strict && (info.ProviderCountry != "" && !slices.Contains(countries, info.ProviderCountry) ||
+			info.DBCountry != "" && !slices.Contains(countries, info.DBCountry)):
 			pass = false
-			failed = append(failed, fmt.Sprintf("%s country is %s by %s but %s by the IP service (%s via %s); geo.strict requires both in [%s]",
-				kind, info.Country, info.CountrySource, info.ProviderCountry, info.PublicIP, info.Interface, strings.Join(countries, ",")))
+			failed = append(failed, fmt.Sprintf("%s country is %s by the IP service but %s by the offline database (%s via %s); geo.strict requires both in [%s]",
+				kind, orDash(info.ProviderCountry), orDash(info.DBCountry), info.PublicIP, info.Interface, strings.Join(countries, ",")))
 		default:
 			passed = append(passed, fmt.Sprintf("%s country %s (%s via %s) is allowed", kind, info.Country, info.PublicIP, info.Interface))
 		}
@@ -396,8 +440,10 @@ func verdict(cfg *config.Config, countries []string, check string, vis *egress.I
 func fillCountries(ev *eventlog.Event, vis, src *egress.Info) {
 	if vis != nil {
 		ev.Interface, ev.VisibleCountry = vis.Interface, vis.Country
-		if vis.ProviderCountry != vis.Country {
-			ev.VisibleCountryAlt = vis.ProviderCountry
+		for _, alt := range []string{vis.ProviderCountry, vis.DBCountry} {
+			if alt != "" && alt != vis.Country {
+				ev.VisibleCountryAlt = alt
+			}
 		}
 		if vis.PublicIP.IsValid() {
 			ev.VisibleIP = vis.PublicIP.String()
@@ -478,6 +524,13 @@ func (e *Engine) record(ev eventlog.Event, watched bool) {
 	default:
 		e.log.Debug("pass", attrs...)
 	}
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func ruleLabel(r *config.Rule) string {

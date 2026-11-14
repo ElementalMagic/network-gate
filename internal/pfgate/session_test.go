@@ -337,3 +337,28 @@ func TestCheckPF(t *testing.T) {
 		t.Errorf("not active again: %+v", st)
 	}
 }
+
+func TestSessionPause(t *testing.T) {
+	ip := netip.MustParseAddr
+	prober := &fakeProber{}
+	prober.set("en0", "RU")
+	eng := policy.New(testConfig(t), prober, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	eng.OnPauseChange(b.Reload)
+	nw := &fakeNet{}
+	nw.set(netIface{Name: "en0", Index: 4, Flags: net.FlagUp, Addrs: []netip.Addr{ip("192.168.1.10")}})
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{pf: pf, interfaces: nw.list, watch: 10 * time.Millisecond, settle: 10 * time.Millisecond, resolver: fakeResolver{}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, "blocking rules", func() bool { return strings.Contains(pf.rules(), "block drop out log quick") })
+	eng.Pause(0)
+	waitFor(t, "no rules while paused", func() bool {
+		return !strings.Contains(pf.rules(), "block") && strings.Contains(pf.rules(), "paused")
+	})
+	eng.Resume()
+	waitFor(t, "blocking rules again", func() bool { return strings.Contains(pf.rules(), "block drop out log quick") })
+}

@@ -22,6 +22,7 @@ import (
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
 	"netgate/internal/policy"
+	"netgate/internal/procinfo"
 )
 
 //go:embed static
@@ -41,6 +42,9 @@ type Deps struct {
 	Logger    *slog.Logger // nil = slog.Default()
 	TokenFile string       // access token persisted here (created with 0600 if missing)
 	Version   string
+	// Programs lists running programs for the rule editor's picker; nil
+	// where the system cannot list them.
+	Programs func() ([]procinfo.Program, error)
 }
 
 type Server struct {
@@ -136,9 +140,12 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/events/stream", s.handleStream)
 	api.HandleFunc("POST /api/check", s.handleCheck)
 	api.HandleFunc("GET /api/dns", s.handleDNS)
+	api.HandleFunc("POST /api/pause", s.handlePause)
+	api.HandleFunc("POST /api/resume", s.handleResume)
+	api.HandleFunc("GET /api/programs", s.handlePrograms)
 	// Method-less patterns catch the remaining methods of known endpoints
 	// (405); anything else under /api/ is 404. Both answer in JSON.
-	for _, p := range []string{"/api/status", "/api/config", "/api/events", "/api/events/stream", "/api/check", "/api/dns"} {
+	for _, p := range []string{"/api/status", "/api/config", "/api/events", "/api/events/stream", "/api/check", "/api/dns", "/api/pause", "/api/resume", "/api/programs"} {
 		api.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "метод не поддерживается")
 		})

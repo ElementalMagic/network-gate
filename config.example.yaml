@@ -27,7 +27,11 @@ system_proxy: false
 # На macOS pf не различает программы: правила с apps там соблюдаются через прокси и `netgate jail`.
 firewall:
   enabled: true
-  resolve_interval: 5m      # как часто заранее разрешать домены из правил
+  resolve_interval: 5m      # как часто заранее разрешать домены из правил (системный DNS + DoH Cloudflare/Google)
+  # Браузеры (Chrome, Edge, Firefox…) сами шифруют DNS (DNS-over-HTTPS), и тогда netgate не видит,
+  # что IP принадлежит отслеживаемому домену. По умолчанию их DoH блокируется — браузер переходит
+  # на системный DNS. true — разрешить браузерам свой DoH.
+  allow_browser_doh: false
 
 # `netgate jail -- команда` / `netgate shell` (macOS): программа и всё, что она запускает,
 # выходят в сеть только через netgate; прямые соединения, UDP и QUIC запрещены песочницей.
@@ -48,17 +52,20 @@ log:
 geo:
   # Офлайн-база стран. Скачать: netgate geo-update
   mmdb: data/country.mmdb
-  # Базы геолокации иногда расходятся (например, офлайн-база говорит CZ, а сервис
-  # определения IP — DE). strict: true — пропускать, только если обе страны разрешены.
+  # Базы геолокации часто расходятся для адресов VPN (например, офлайн-база говорит GB,
+  # а Cloudflare — NL). prefer: provider — страна по ответу сервиса (первым идёт Cloudflare,
+  # это ровно то, что видят сайты за Cloudflare: chatgpt.com, openai.com…); mmdb — по офлайн-базе.
+  prefer: provider
+  # strict: true — пропускать, только если обе страны (сервиса и базы) разрешены.
   strict: false
 
 egress:
-  cache_ttl: 2m             # сколько помнить внешний IP/страну интерфейса
+  cache_ttl: 30s            # как долго помнить внешний IP/страну интерфейса (смена сервера VPN замечается не позже)
   fail_ttl: 10s             # сколько помнить неудачную проверку
   probe_timeout: 5s
   source_interface: auto    # физический интерфейс «реального» местоположения (en0 и т.п.)
   # providers:              # свои сервисы определения IP (JSON с полями ip и country)
-  #   - https://api.country.is/
+  #   - https://www.cloudflare.com/cdn-cgi/trace
 
 # Правила проверяются по порядку, срабатывает первое совпавшее (с учётом apps).
 # Записи в match/files:
@@ -74,22 +81,24 @@ rules:
     match:
       - chatgpt.com
       - openai.com
-      - claude.ai
-      - anthropic.com
+      # Осторожно с claude.ai / anthropic.com: Claude Code перестанет работать,
+      # когда VPN не в нужной стране.
 
-  # Только для программ: всё, что запущено из терминала Ghostty (curl, git, npm, python…),
+  # Ниже — примеры. Раскомментируйте нужное (или добавьте правила в веб-интерфейсе).
+
+  # Только для программ: всё, что запущено из терминала (curl, git, npm, python…),
   # должно выходить из NL. apps — имя программы, приложение (.app) или полный путь;
   # совпадение по любому «родителю», поэтому достаточно указать терминал.
-  - name: terminal-only-nl
-    action: check
-    apps: [ghostty, Terminal, iTerm2, WindowsTerminal.exe]
-    # match не задан — правило относится ко всем адресам этих программ
+  # match не задан — правило относится ко всем адресам этих программ.
+  # - name: terminal-only-nl
+  #   action: check
+  #   apps: [ghostty, Terminal, iTerm2, WindowsTerminal.exe]
 
-  - name: banks-home-only
-    action: check
-    countries: [RU]
-    check: visible
-    match:
-      - sberbank.ru
-      - "*.tbank.ru"
-    # files: [lists/banks.txt]   # по одной записи на строку, # — комментарии
+  # Банк — только из домашней страны, не через VPN.
+  # - name: banks-home-only
+  #   action: check
+  #   countries: [RU]
+  #   match:
+  #     - sberbank.ru
+  #     - "*.tbank.ru"
+  #   # files: [lists/banks.txt]   # по одной записи на строку, # — комментарии

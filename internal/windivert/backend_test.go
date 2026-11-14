@@ -115,7 +115,14 @@ type harness struct {
 // start runs a backend whose sockets belong to owners (local endpoint → PID).
 func start(t *testing.T, owners map[netip.AddrPort]int) *harness {
 	t.Helper()
+	return startAt(t, owners, time.Now)
+}
+
+// startAt is start with a controllable clock.
+func startAt(t *testing.T, owners map[netip.AddrPort]int, now func() time.Time) *harness {
+	t.Helper()
 	b := New(Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	b.now = now
 	d := newDecider()
 	b.decide, b.selfPID = d.decide, selfPID
 	b.ownerPID = func(proto string, local netip.AddrPort) (int, error) {
@@ -438,9 +445,77 @@ func TestFilterBalanced(t *testing.T) {
 	if depth != 0 {
 		t.Fatal("unbalanced '('")
 	}
-	for _, part := range []string{"tcp.Syn and !tcp.Ack", "udp.DstPort != 53", "inbound and !loopback and udp and udp.SrcPort == 53"} {
+	for _, part := range []string{"outbound and !loopback and (tcp or", "udp.DstPort != 53", "inbound and !loopback and udp and udp.SrcPort == 53"} {
 		if !strings.Contains(Filter, part) {
 			t.Errorf("filter lacks %q", part)
 		}
 	}
+}
+
+func tcpSeg(src, dst netip.AddrPort, seq, ack uint32, flags uint8, payload string) []byte {
+	ip := ipHeader(src.Addr(), dst.Addr(), packet.ProtoTCP, 20+len(payload))
+	tcp := make([]byte, 20)
+	binary.BigEndian.PutUint16(tcp[0:], src.Port())
+	binary.BigEndian.PutUint16(tcp[2:], dst.Port())
+	binary.BigEndian.PutUint32(tcp[4:], seq)
+	binary.BigEndian.PutUint32(tcp[8:], ack)
+	tcp[12], tcp[13] = 5<<4, flags
+	return append(append(ip, tcp...), payload...)
+}
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) add(d time.Duration) { c.mu.Lock(); c.t = c.t.Add(d); c.mu.Unlock() }
+
+// A connection opened before netgate started is decided on its next packet,
+// and an allowed connection is cut with a RST once a re-check blocks it
+// (e.g. the VPN switched to a server in another country).
+func TestOpenConnectionDecidedAndCutOnRecheck(t *testing.T) {
+	clk := &fakeClock{t: t0}
+	hs := startAt(t, map[netip.AddrPort]int{client: 1000}, clk.now)
+
+	data := tcpSeg(client, server, 1000, 5000, packet.FlagACK|0x08, "hello")
+	hs.push(data, true)
+	if f := <-hs.d.called; f.Process == nil || f.Process.PID != 1000 {
+		t.Fatalf("mid-connection packet must be decided with its process, got %+v", f)
+	}
+	hs.d.verdict <- true
+	if got := hs.h.expectSent(t); !bytes.Equal(got.data, data) {
+		t.Fatal("allowed packet not re-injected unchanged")
+	}
+
+	clk.add(recheckEvery + time.Second)
+	next := tcpSeg(client, server, 1005, 5000, packet.FlagACK|0x08, "world")
+	hs.push(next, true)
+	if got := hs.h.expectSent(t); !bytes.Equal(got.data, next) {
+		t.Fatal("a packet that triggers a re-check must still pass without delay")
+	}
+	<-hs.d.called
+	hs.d.verdict <- false
+	deadline := time.Now().Add(2 * time.Second)
+	for hs.b.stats.cut.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := hs.b.stats.cut.Load(); n != 1 {
+		t.Fatalf("flows_cut = %d, want 1", n)
+	}
+
+	last := tcpSeg(client, server, 1010, 5000, packet.FlagACK|0x08, "again")
+	hs.push(last, true)
+	got := hs.h.expectSent(t)
+	p, err := packet.Parse(got.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := binary.BigEndian.Uint32(got.data[p.HeaderLen+4:])
+	ack := binary.BigEndian.Uint32(got.data[p.HeaderLen+8:])
+	if p.Src != server || p.Dst != client || p.TCPFlags != packet.FlagRST|packet.FlagACK || seq != 5000 || ack != 1015 || got.addr.Outbound() {
+		t.Errorf("want inbound RST seq=5000 ack=1015, got %v→%v flags %#x seq=%d ack=%d outbound=%v",
+			p.Src, p.Dst, p.TCPFlags, seq, ack, got.addr.Outbound())
+	}
+	hs.h.expectNothing(t) // the blocked packet itself is dropped
 }

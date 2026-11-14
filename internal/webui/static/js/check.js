@@ -70,8 +70,9 @@ function infoCell(info, allowed) {
     stamp(info.country, allowed), ' ',
     h('span', { class: 'mono' }, info.public_ip || '?'),
     h('span', { class: 'muted' }, ` через ${info.interface || '?'}`),
-    info.provider_country && info.provider_country !== info.country
-      ? h('span', { class: 'disagree', title: `Сервис определения IP считает, что это ${countryName(info.provider_country)}` }, `IP: ${info.provider_country}`)
+    info.provider_country && info.db_country && info.provider_country !== info.db_country
+      ? h('span', { class: 'disagree', title: `Сервис определения IP: ${countryName(info.provider_country)}; офлайн-база: ${countryName(info.db_country)}` },
+          info.country === info.provider_country ? `база: ${info.db_country}` : `сервис: ${info.provider_country}`)
       : null);
 }
 

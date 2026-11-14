@@ -46,21 +46,38 @@ func fold(acc uint64) uint16 {
 	return ^uint16(acc)
 }
 
-// buildRST returns an inbound TCP RST|ACK from the destination of syn back
-// to its sender that acknowledges the SYN. Delivered to a socket in
-// SYN-SENT, it makes connect() fail at once with "connection refused"
-// (RFC 793 §3.9) instead of timing out. Checksums are filled in.
-func buildRST(syn []byte) ([]byte, error) {
-	syn = trimIP(syn)
-	p, err := packet.Parse(syn)
+// buildRST returns an inbound TCP RST|ACK from the destination of an outbound
+// TCP packet back to its sender. For a SYN it makes connect() fail at once
+// with "connection refused" (RFC 793 §3.9) instead of timing out; for a
+// packet of an established connection it carries the sequence number the
+// local stack expects next (the packet's ACK number), the only value a
+// RFC 5961 stack accepts, so the connection is torn down immediately.
+// Checksums are filled in.
+func buildRST(pkt []byte) ([]byte, error) {
+	pkt = trimIP(pkt)
+	p, err := packet.Parse(pkt)
 	if err != nil {
 		return nil, err
 	}
-	if p.Proto != packet.ProtoTCP || p.TCPFlags&packet.FlagSYN == 0 {
-		return nil, errors.New("windivert: not a TCP SYN")
+	if p.Proto != packet.ProtoTCP || p.TCPFlags&packet.FlagRST != 0 {
+		return nil, errors.New("windivert: not a TCP packet that can be reset")
 	}
-	seq := binary.BigEndian.Uint32(syn[p.HeaderLen+4:])
-	ack := seq + 1 + uint32(len(p.Payload)) // TCP Fast Open SYNs carry data
+	outSeq := binary.BigEndian.Uint32(pkt[p.HeaderLen+4:])
+	outAck := binary.BigEndian.Uint32(pkt[p.HeaderLen+8:])
+	// Acknowledge everything the packet carried (SYN and FIN count as one).
+	ack := outSeq + uint32(len(p.Payload))
+	if p.TCPFlags&packet.FlagSYN != 0 {
+		ack++
+	}
+	if p.TCPFlags&packet.FlagFIN != 0 {
+		ack++
+	}
+	var seq uint32 // nothing is acknowledged by a SYN yet: sequence number 0
+	if p.TCPFlags&packet.FlagACK != 0 {
+		seq = outAck
+	} else if p.TCPFlags&packet.FlagSYN == 0 {
+		return nil, errors.New("windivert: TCP packet without SYN or ACK")
+	}
 	src, dst := p.Dst.Addr(), p.Src.Addr()
 
 	var out, tcp []byte
@@ -89,8 +106,9 @@ func buildRST(syn []byte) ([]byte, error) {
 	}
 	binary.BigEndian.PutUint16(tcp[0:], p.Dst.Port())
 	binary.BigEndian.PutUint16(tcp[2:], p.Src.Port())
-	binary.BigEndian.PutUint32(tcp[8:], ack) // sequence number stays 0
-	tcp[12] = 5 << 4                         // 20-byte header
+	binary.BigEndian.PutUint32(tcp[4:], seq)
+	binary.BigEndian.PutUint32(tcp[8:], ack)
+	tcp[12] = 5 << 4 // 20-byte header
 	tcp[13] = packet.FlagRST | packet.FlagACK
 	binary.BigEndian.PutUint16(tcp[16:], transportChecksum(src, dst, packet.ProtoTCP, tcp))
 	return out, nil

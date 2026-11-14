@@ -25,11 +25,12 @@ function providerHost(url) {
 const family = (f) => (f === 6 ? 'IPv6' : f === 4 ? 'IPv4' : '');
 
 function disagreement(info) {
-  if (!info.provider_country || info.provider_country === info.country) return null;
+  const svc = info.provider_country, db = info.db_country;
+  if (!svc || !db || svc === db) return null;
   return h('span', {
     class: 'disagree',
-    title: `Офлайн-база: ${countryName(info.country)}; сервис определения IP (${providerHost(info.provider)}): ${countryName(info.provider_country)}. Базы геолокации расходятся — включите строгую геолокацию в настройках, если нужно, чтобы обе страны были разрешены.`,
-  }, `сервис IP: ${info.provider_country}`);
+    title: `Сервис определения IP (${providerHost(info.provider)}): ${countryName(svc)}; офлайн-база: ${countryName(db)}. Для проверки используется ${countryName(info.country)}. Базы геолокации расходятся — включите строгую геолокацию в настройках, если нужно, чтобы обе страны были разрешены.`,
+  }, info.country === svc ? `база: ${db}` : `сервис: ${svc}`);
 }
 
 function locator(st) {
@@ -89,11 +90,41 @@ function interfaces(st) {
     body);
 }
 
-function detailText(detail) {
-  if (!detail) return '';
-  return Object.entries(detail)
-    .map(([k, v]) => `${k}: ${v !== null && typeof v === 'object' ? JSON.stringify(v) : v}`)
-    .join('; ');
+const DETAIL_LABELS = {
+  listen: 'адрес', anchor: 'якорь pf', last_sync: 'синхронизация', pflog: 'журнал блокировок',
+  flows_decided: 'решений', flows_allowed: 'пропущено', flows_blocked: 'заблокировано',
+  flows_tracked: 'потоков сейчас', rechecks: 'перепроверок', flows_cut: 'оборвано соединений',
+  dns_answers: 'DNS-ответов', queue_drops: 'потерь очереди', send_errors: 'ошибок отправки',
+  driver_version: 'драйвер',
+};
+
+// detailView turns a backend's free-form status detail into readable lines:
+// rule summaries and interfaces first, short values as "label: value", and
+// everything bulky (ruleset text, sniffed interfaces) folded away.
+function detailView(detail) {
+  const lines = [];
+  const facts = [];
+  const extra = {};
+  for (const [k, v] of Object.entries(detail)) {
+    if (v === null || v === '' || (k === 'dry_run' && v === false)) continue;
+    if (k === 'rules' && Array.isArray(v)) {
+      v.forEach((r) => r && r.summary && lines.push(h('div', null, r.summary)));
+    } else if (k === 'interfaces' && Array.isArray(v)) {
+      lines.push(h('div', null, 'Интерфейсы: ' + v.map((i) => `${i.name} IPv${i.family} ${i.country || '??'}`).join(', ')));
+    } else if (typeof v === 'object' || (typeof v === 'string' && (v.length > 80 || v.includes('\n')))) {
+      extra[k] = v;
+    } else if (k === 'last_sync') {
+      facts.push(`${DETAIL_LABELS[k]}: ${relTime(v)}`);
+    } else {
+      facts.push(`${DETAIL_LABELS[k] || k}: ${v}`);
+    }
+  }
+  const more = Object.keys(extra).length
+    ? h('details', null, h('summary', null, 'Подробности'),
+      h('pre', null, Object.entries(extra)
+        .map(([k, v]) => `${k}:\n${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`).join('\n\n')))
+    : null;
+  return h('div', { class: 'detail' }, lines, facts.length ? h('div', { class: 'mono' }, facts.join(' · ')) : null, more);
 }
 
 function backends(st) {
@@ -107,7 +138,7 @@ function backends(st) {
           h('span', { class: 'dot' }),
           h('span', { class: 'name' }, BACKEND[b.name] || b.name),
           h('span', { class: 'state' }, b.error ? `ошибка: ${b.error}` : b.active ? 'работает' : 'не активен'),
-          b.detail && Object.keys(b.detail).length ? h('span', { class: 'detail mono' }, detailText(b.detail)) : null);
+          b.detail && Object.keys(b.detail).length ? detailView(b.detail) : null);
       }))
       : h('p', { class: 'empty' }, 'Нет запущенных механизмов перехвата.'));
 }

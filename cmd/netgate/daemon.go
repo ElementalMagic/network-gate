@@ -16,13 +16,15 @@ import (
 
 	"netgate/internal/backend"
 	"netgate/internal/config"
+	"netgate/internal/procinfo"
 	"netgate/internal/proxy"
 	"netgate/internal/service"
 	"netgate/internal/sysproxy"
+	"netgate/internal/warmup"
 	"netgate/internal/webui"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func cmdRun(args []string) error {
 	fs, cfgPath := newFlags("run")
@@ -84,8 +86,11 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 			}
 		}()
 	}
+	warmer := &warmup.Warmer{Config: a.engine.Config, DNS: a.engine.DNS(), Resolver: net.DefaultResolver, Logger: a.log}
+	go warmer.Run(ctx)
 	go a.prober.Run(ctx)
-	go a.watchConfig(ctx, cfgPath, reloadFirewall)
+	go a.watchConfig(ctx, cfgPath, func() { reloadFirewall(); warmer.Kick() })
+	a.engine.OnPauseChange(reloadFirewall)
 	go a.watchDefaultRoute(ctx)
 
 	if a.cfg.UI.Listen != "off" {
@@ -98,7 +103,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 	for i, b := range backends {
 		names[i] = b.Name()
 	}
-	a.log.Info("netgate running", "version", version, "proxy", ln.Addr().String(), "backends", strings.Join(names, ","),
+	a.log.Info("netgate running", "version", fullVersion(), "proxy", ln.Addr().String(), "backends", strings.Join(names, ","),
 		"expected_countries", strings.Join(a.cfg.ExpectedCountries, ","), "rules", len(a.cfg.Rules),
 		"event_log", a.cfg.Resolve(a.cfg.Log.File))
 
@@ -140,7 +145,7 @@ func (a *app) startUI(ctx context.Context, statuses func() []backend.Status, wg 
 	tokenFile := a.cfg.Resolve("data/ui-token")
 	srv, err := webui.New(webui.Deps{
 		Engine: a.engine, Events: a.events, Prober: a.prober, Backends: statuses,
-		Logger: a.log, TokenFile: tokenFile, Version: version,
+		Logger: a.log, TokenFile: tokenFile, Version: fullVersion(), Programs: procinfo.ListPrograms,
 	})
 	if err != nil {
 		return err

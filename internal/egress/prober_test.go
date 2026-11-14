@@ -412,7 +412,7 @@ func TestCountryPrecedence(t *testing.T) {
 		wantCountry string
 		wantSource  string
 	}{
-		{"mmdb wins", fakeDB{pub: "NL"}, "DE", "NL", "mmdb"},
+		{"provider wins", fakeDB{pub: "GB"}, "NL", "NL", "provider"},
 		{"mmdb without provider", fakeDB{pub: "NL"}, "", "NL", "mmdb"},
 		{"mmdb miss uses provider", fakeDB{}, "DE", "DE", "provider"},
 		{"no db uses provider", nil, "DE", "DE", "provider"},
@@ -432,6 +432,21 @@ func TestCountryPrecedence(t *testing.T) {
 				t.Fatalf("country = %q/%q, want %q/%q", info.Country, info.CountrySource, tt.wantCountry, tt.wantSource)
 			}
 		})
+	}
+}
+
+func TestCountryPreferDB(t *testing.T) {
+	pub := netip.MustParseAddr("198.51.100.7")
+	fp := newFakeProbe()
+	fp.country = "NL"
+	p, _ := newTestProber(t, fakeDB{pub: "GB"}, fp)
+	p.cfg.PreferDB = true
+	info, err := p.Visible(t.Context(), netip.MustParseAddr("1.1.1.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Country != "GB" || info.CountrySource != "mmdb" || info.ProviderCountry != "NL" || info.DBCountry != "GB" {
+		t.Fatalf("info = %+v", info)
 	}
 }
 

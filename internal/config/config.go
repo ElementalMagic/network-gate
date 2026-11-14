@@ -66,6 +66,10 @@ type FirewallConfig struct {
 	// ResolveInterval: how often watched domains are re-resolved so their
 	// addresses are known before any program connects. Default 5m.
 	ResolveInterval Duration `yaml:"resolve_interval" json:"resolve_interval"`
+	// AllowBrowserDoH lets browsers use their own DNS-over-HTTPS. By default
+	// it is blocked so they fall back to the system DNS, which netgate sees;
+	// otherwise a browser's lookups are invisible and domain rules can miss.
+	AllowBrowserDoH bool `yaml:"allow_browser_doh" json:"allow_browser_doh"`
 }
 
 // JailConfig controls `netgate jail`: programs started in the jail may reach
@@ -91,6 +95,10 @@ type LogConfig struct {
 
 type GeoConfig struct {
 	MMDB string `yaml:"mmdb" json:"mmdb"`
+	// Prefer picks the country used for checks when sources disagree:
+	// "provider" (default: the echo service, Cloudflare first — what sites
+	// behind Cloudflare see) or "mmdb" (the offline database).
+	Prefer string `yaml:"prefer" json:"prefer"`
 	// Strict requires both the offline database and the echo service (when
 	// both have an answer) to name an allowed country.
 	Strict bool `yaml:"strict" json:"strict"`
@@ -204,6 +212,17 @@ func (c *Config) Save() error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	// Keep the file's mode and owner: the daemon runs as root, but the user
+	// must still be able to edit the config afterwards.
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(c.Path); err == nil {
+		mode = st.Mode().Perm()
+		keepOwner(tmp.Name(), st)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		tmp.Close()
 		return err
@@ -239,6 +258,9 @@ func (c *Config) setDefaults() {
 	if c.Geo.MMDB == "" {
 		c.Geo.MMDB = "data/country.mmdb"
 	}
+	if c.Geo.Prefer == "" {
+		c.Geo.Prefer = "provider"
+	}
 	if c.Firewall.ResolveInterval == 0 {
 		c.Firewall.ResolveInterval = Duration(5 * time.Minute)
 	}
@@ -272,6 +294,9 @@ func (c *Config) validate() error {
 	}
 	if !oneOf(c.OnUnknownCountry, ActionAllow, ActionBlock) {
 		add("on_unknown_country: must be allow or block, got %q", c.OnUnknownCountry)
+	}
+	if !oneOf(c.Geo.Prefer, "provider", "mmdb") {
+		add("geo.prefer: must be provider or mmdb, got %q", c.Geo.Prefer)
 	}
 	if !oneOf(c.Log.Allowed, LogAllowedNone, LogAllowedWatched, LogAllowedAll) {
 		add("log.allowed: must be none, watched or all, got %q", c.Log.Allowed)

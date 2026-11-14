@@ -2,6 +2,7 @@
 import { h, replace, toast } from './dom.js';
 import { countryDatalist } from './countries.js';
 import { state, on, isDirty, loadConfig, refreshStatus, save, discard } from './state.js';
+import { api } from './api.js';
 import * as statusView from './status.js';
 import * as rulesView from './rules.js';
 import * as settingsView from './settings.js';
@@ -91,6 +92,9 @@ function updateHealth() {
   } else if (state.statusError) {
     cls = 'bad';
     msg = 'Нет связи с netgate';
+  } else if (st && st.pause && st.pause.paused) {
+    cls = 'warn';
+    msg = 'Защита на паузе';
   } else if (st) {
     const list = st.backends || [];
     const failed = list.filter((b) => b.error);
@@ -111,6 +115,63 @@ function updateHealth() {
   }
   el.className = `health ${cls}`;
   text.textContent = msg;
+}
+
+// ---------- pause ----------
+
+const timeFmt = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+function updatePause() {
+  const p = (state.status && state.status.pause) || {};
+  const bar = document.getElementById('pausebar');
+  const btn = document.getElementById('pause-btn');
+  bar.hidden = !p.paused;
+  btn.hidden = !!p.paused;
+  if (p.paused) {
+    document.getElementById('pausebar-text').textContent = p.until
+      ? `до ${timeFmt.format(new Date(p.until))} — весь трафик проходит без проверки, затем защита включится сама.`
+      : '— весь трафик проходит без проверки, пока вы не возобновите защиту.';
+  }
+}
+
+function setMenu(open) {
+  document.getElementById('pause-menu').hidden = !open;
+  document.getElementById('pause-btn').setAttribute('aria-expanded', String(open));
+}
+
+async function pauseFor(minutes) {
+  setMenu(false);
+  try {
+    await api('POST', '/api/pause', { minutes });
+    await refreshStatus();
+    toast(minutes ? `Защита на паузе на ${minutes === 60 ? '1 час' : `${minutes} минут`}.` : 'Защита на паузе до возобновления.');
+  } catch (err) {
+    toast(`Не удалось поставить на паузу: ${err.message}`, { error: true });
+  }
+}
+
+async function resume() {
+  try {
+    await api('POST', '/api/resume', {});
+    await refreshStatus();
+    toast('Защита снова включена.');
+  } catch (err) {
+    toast(`Не удалось возобновить защиту: ${err.message}`, { error: true });
+  }
+}
+
+function initPause() {
+  const btn = document.getElementById('pause-btn');
+  const menu = document.getElementById('pause-menu');
+  btn.addEventListener('click', (e) => { e.stopPropagation(); setMenu(menu.hidden); });
+  menu.addEventListener('click', (e) => {
+    const item = e.target.closest('[data-minutes]');
+    if (item) pauseFor(Number(item.dataset.minutes));
+  });
+  document.addEventListener('click', (e) => { if (!e.target.closest('#pause')) setMenu(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setMenu(false); });
+  document.getElementById('resume-btn').addEventListener('click', resume);
+  on('status', updatePause);
 }
 
 function unauthorized() {
@@ -135,6 +196,7 @@ async function init() {
   on('config', updateSavebar);
   on('errors', updateSavebar);
   on('status', updateHealth);
+  initPause();
   document.getElementById('save-btn').addEventListener('click', onSave);
   document.getElementById('discard-btn').addEventListener('click', () => { discard(); toast('Изменения отменены.'); });
   window.addEventListener('netgate:unauthorized', unauthorized);

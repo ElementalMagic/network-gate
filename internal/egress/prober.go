@@ -15,17 +15,22 @@ import (
 )
 
 const (
-	defaultCacheTTL      = 2 * time.Minute
+	defaultCacheTTL      = 30 * time.Second
 	defaultFailTTL       = 10 * time.Second
 	defaultProbeTimeout  = 5 * time.Second
 	defaultWatchInterval = 2 * time.Second
 )
 
+// defaultProviders: Cloudflare's trace endpoint first — it returns the
+// country Cloudflare assigns to the caller, which is exactly what the many
+// sites behind Cloudflare (chatgpt.com, openai.com, …) see. api.country.is
+// often reports the registration country of hosting ranges, so it is late.
 var defaultProviders = []string{
-	"https://api.country.is/",
+	"https://www.cloudflare.com/cdn-cgi/trace",
 	"https://ipinfo.io/json",
-	"https://ifconfig.co/json",
 	"https://ipwho.is/",
+	"https://ifconfig.co/json",
+	"https://api.country.is/",
 	"https://api64.ipify.org?format=json",
 }
 
@@ -379,11 +384,18 @@ func (p *Prober) probe(ctx context.Context, k key) (Info, error) {
 	}
 	if p.db != nil {
 		if cc, ok := p.db.Country(pub); ok && cc != "" {
-			info.Country, info.CountrySource = cc, "mmdb"
+			info.DBCountry = cc
 		}
 	}
-	if info.Country == "" && provCC != "" {
-		info.Country, info.CountrySource = provCC, "provider"
+	first, second := [2]string{info.ProviderCountry, "provider"}, [2]string{info.DBCountry, "mmdb"}
+	if p.cfg.PreferDB {
+		first, second = second, first
+	}
+	for _, c := range [][2]string{first, second} {
+		if c[0] != "" {
+			info.Country, info.CountrySource = c[0], c[1]
+			break
+		}
 	}
 	p.log.Debug("egress probe",
 		"iface", k.iface, "family", k.family, "public_ip", pub,

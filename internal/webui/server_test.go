@@ -23,6 +23,7 @@ import (
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
 	"netgate/internal/policy"
+	"netgate/internal/procinfo"
 )
 
 // fakeProber sends IPv4 through an NL VPN tunnel and IPv6 through the RU ISP.
@@ -99,6 +100,9 @@ func newEnv(t *testing.T) *env {
 	e.srv, err = New(Deps{
 		Engine: e.engine, Events: e.events, Prober: p, TokenFile: e.tokenFile, Version: "test",
 		Backends: func() []backend.Status { return []backend.Status{{Name: "proxy", Active: true}} },
+		Programs: func() ([]procinfo.Program, error) {
+			return []procinfo.Program{{Entry: "Telegram", Name: "Telegram", Kind: "app", Category: procinfo.CatChat, Processes: 2, Names: []string{"Telegram"}, Sockets: 3, User: true}}, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -597,4 +601,41 @@ func TestServeShutdown(t *testing.T) {
 	if _, err := io.ReadAll(r); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Logf("stream closed with %v", err)
 	}
+}
+
+func TestPauseResume(t *testing.T) {
+	e := newEnv(t)
+	resp := e.do("POST", "/api/pause", `{"minutes":15}`, e.bearer, jsonBody)
+	st := decode[map[string]any](t, expectStatus(t, resp, http.StatusOK))
+	if st["paused"] != true || st["until"] == nil {
+		t.Fatalf("pause response = %v", st)
+	}
+	status := decode[map[string]any](t, expectStatus(t, e.do("GET", "/api/status", "", e.bearer), http.StatusOK))
+	if p, _ := status["pause"].(map[string]any); p["paused"] != true {
+		t.Fatalf("status.pause = %v", status["pause"])
+	}
+	expectStatus(t, e.do("POST", "/api/pause", `{"minutes":-1}`, e.bearer, jsonBody), http.StatusBadRequest)
+	expectStatus(t, e.do("POST", "/api/pause", `{"minutes":15}`, jsonBody), http.StatusUnauthorized)
+
+	resp = e.do("POST", "/api/resume", `{}`, e.bearer, jsonBody)
+	if st := decode[map[string]any](t, expectStatus(t, resp, http.StatusOK)); st["paused"] != false {
+		t.Fatalf("resume response = %v", st)
+	}
+	expectStatus(t, e.do("GET", "/api/pause", "", e.bearer), http.StatusMethodNotAllowed)
+}
+
+func TestPrograms(t *testing.T) {
+	e := newEnv(t)
+	resp := e.do("GET", "/api/programs", "", e.bearer)
+	got := decode[programsResponse](t, expectStatus(t, resp, http.StatusOK))
+	if len(got.Programs) != 1 || got.Programs[0].Entry != "Telegram" || got.Time == "" {
+		t.Fatalf("programs = %+v", got)
+	}
+	expectStatus(t, e.do("GET", "/api/programs", ""), http.StatusUnauthorized)
+	expectStatus(t, e.do("POST", "/api/programs", "{}", e.bearer, jsonBody), http.StatusMethodNotAllowed)
+
+	e.srv.d.Programs = nil
+	expectStatus(t, e.do("GET", "/api/programs", "", e.bearer), http.StatusNotImplemented)
+	e.srv.d.Programs = func() ([]procinfo.Program, error) { return nil, errors.New("boom") }
+	expectStatus(t, e.do("GET", "/api/programs", "", e.bearer), http.StatusInternalServerError)
 }

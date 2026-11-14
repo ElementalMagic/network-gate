@@ -5,6 +5,7 @@ import { stamp, countryName } from './countries.js';
 import { ACTION, CHECK, DEFAULT_ACTION } from './text.js';
 import { state, on, touch, ruleErrors, dropRuleErrors } from './state.js';
 import { countryChips } from './chips.js';
+import { appsField } from './apps.js';
 
 let root;
 let flashName = '';
@@ -184,8 +185,7 @@ function openEditor(index) {
   const name = h('input', { type: 'text', id: 'rule-name', value: r.name, required: true, autocomplete: 'off', spellcheck: 'false', placeholder: 'например, ai-services' });
   const match = h('textarea', { id: 'rule-match', rows: 6, spellcheck: 'false', placeholder: 'chatgpt.com\n*.openai.com\n203.0.113.0/24' });
   match.value = r.match.join('\n');
-  const apps = h('textarea', { id: 'rule-apps', rows: 3, spellcheck: 'false', placeholder: 'Пусто — все программы\nTerminal\ncurl\n/Applications/Telegram.app' });
-  apps.value = r.apps.join('\n');
+  const apps = appsField({ value: r.apps, onChange: () => setErr('rule-match', '') });
   const files = h('textarea', { id: 'rule-files', rows: 2, spellcheck: 'false', placeholder: 'lists/banks.txt' });
   files.value = r.files.join('\n');
   const chips = countryChips({
@@ -229,9 +229,9 @@ function openEditor(index) {
         id: 'rule-match',
         hint: 'По одному на строку: example.com — домен и все поддомены, *.example.com — только поддомены, IP-адрес или подсеть (203.0.113.0/24).',
       }),
-      field('Программы', apps, {
+      field('Программы', apps.el, {
         id: 'rule-apps',
-        hint: 'По одной на строку: имя файла (curl), приложение (Terminal) или полный путь. Правило действует и на программы, запущенные из них. Пусто — все программы. Если адресов нет, правило охватывает все соединения этих программ.',
+        hint: 'Если ничего не выбрано, правило действует на все программы. Выбранная программа охватывает и всё, что из неё запущено. Если адресов в правиле нет, оно действует на все соединения выбранных программ.',
       }),
       field('Файлы со списками адресов', files, {
         id: 'rule-files',
@@ -259,7 +259,7 @@ function openEditor(index) {
     setErr('rule-countries', '');
     r.name = name.value.trim();
     r.match = lines(match.value);
-    r.apps = lines(apps.value);
+    r.apps = apps.get();
     r.files = lines(files.value);
     let ok = true;
     const taken = rules().some((o, k) => k !== index && o.name === r.name);

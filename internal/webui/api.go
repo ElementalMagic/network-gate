@@ -25,6 +25,7 @@ import (
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
 	"netgate/internal/policy"
+	"netgate/internal/procinfo"
 )
 
 // keepaliveInterval is how often the event stream sends a comment so proxies
@@ -64,20 +65,21 @@ func decodeError(w http.ResponseWriter, err error) {
 }
 
 type statusResponse struct {
-	Version           string           `json:"version"`
-	Time              string           `json:"time"`
-	ConfigPath        string           `json:"config_path"`
-	Listen            string           `json:"listen"`
-	UIListen          string           `json:"ui_listen"`
-	Source            *egress.Info     `json:"source"`
-	Interfaces        []egress.Info    `json:"interfaces"`
-	Backends          []backend.Status `json:"backends"`
-	ExpectedCountries []string         `json:"expected_countries"`
-	DefaultAction     string           `json:"default_action"`
-	OnUnknownCountry  string           `json:"on_unknown_country"`
-	GeoStrict         bool             `json:"geo_strict"`
-	RuleCount         int              `json:"rule_count"`
-	EventsEnabled     bool             `json:"events_enabled"`
+	Version           string            `json:"version"`
+	Time              string            `json:"time"`
+	ConfigPath        string            `json:"config_path"`
+	Listen            string            `json:"listen"`
+	UIListen          string            `json:"ui_listen"`
+	Source            *egress.Info      `json:"source"`
+	Interfaces        []egress.Info     `json:"interfaces"`
+	Backends          []backend.Status  `json:"backends"`
+	ExpectedCountries []string          `json:"expected_countries"`
+	DefaultAction     string            `json:"default_action"`
+	OnUnknownCountry  string            `json:"on_unknown_country"`
+	GeoStrict         bool              `json:"geo_strict"`
+	RuleCount         int               `json:"rule_count"`
+	EventsEnabled     bool              `json:"events_enabled"`
+	Pause             policy.PauseState `json:"pause"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +98,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		GeoStrict:         cfg.Geo.Strict,
 		RuleCount:         len(cfg.Rules),
 		EventsEnabled:     s.d.Events != nil,
+		Pause:             s.d.Engine.PauseState(),
 	}
 	if s.d.Prober != nil {
 		if src, ok := s.d.Prober.SourceCached(); ok {
@@ -261,6 +264,51 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 // handleCheck evaluates a destination like a real connection would, without
 // connecting and without writing to the event log.
+// handlePause pauses protection: {"minutes": 15}; 0 or absent = until resumed.
+func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Minutes int `json:"minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		decodeError(w, err)
+		return
+	}
+	if req.Minutes < 0 || req.Minutes > 7*24*60 {
+		writeError(w, http.StatusBadRequest, "пауза — от 1 минуты до 7 дней, или 0 — до возобновления")
+		return
+	}
+	s.d.Engine.Pause(time.Duration(req.Minutes) * time.Minute)
+	writeJSON(w, http.StatusOK, s.d.Engine.PauseState())
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	s.d.Engine.Resume()
+	writeJSON(w, http.StatusOK, s.d.Engine.PauseState())
+}
+
+type programsResponse struct {
+	Time     string             `json:"time"`
+	Programs []procinfo.Program `json:"programs"`
+}
+
+// handlePrograms lists running programs for the rule editor's picker.
+func (s *Server) handlePrograms(w http.ResponseWriter, r *http.Request) {
+	if s.d.Programs == nil {
+		writeError(w, http.StatusNotImplemented, "список запущенных программ на этой системе недоступен")
+		return
+	}
+	list, err := s.d.Programs()
+	if err != nil {
+		s.log.Warn("listing programs failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "не удалось получить список программ: "+err.Error())
+		return
+	}
+	if list == nil {
+		list = []procinfo.Program{}
+	}
+	writeJSON(w, http.StatusOK, programsResponse{Time: time.Now().UTC().Format(time.RFC3339), Programs: list})
+}
+
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Host string `json:"host"`

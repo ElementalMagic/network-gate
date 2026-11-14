@@ -66,7 +66,7 @@ func validToken(t string) bool {
 // writeToken replaces path atomically with a 0600 file.
 func writeToken(path, token string) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".netgate-token-*")

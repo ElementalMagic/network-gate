@@ -58,6 +58,16 @@ func TestParseEcho(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "cloudflare trace",
+			body: "fl=123f45\nh=www.cloudflare.com\nip=187.13.74.130\nts=1763040000.1\nvisit_scheme=https\nuag=netgate/0.1\ncolo=AMS\nsliver=none\nhttp=http/1.1\nloc=NL\ntls=TLSv1.3\nsni=plaintext\nwarp=off\n",
+			ip:   "187.13.74.130", country: "NL",
+		},
+		{
+			name: "cloudflare trace unknown location",
+			body: "ip=2001:db8::5\nloc=XX\n",
+			ip:   "2001:db8::5",
+		},
+		{
 			name: "api64.ipify.org json",
 			body: `{"ip":"2001:db8::abcd"}`,
 			ip:   "2001:db8::abcd",

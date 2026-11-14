@@ -481,6 +481,9 @@ func (s *session) infos() map[ifaceKey]*egress.Info {
 func (s *session) apply(ctx context.Context, forceTables bool) error {
 	allowed := s.allowed()
 	text, refs := renderRuleset(s.specs, allowed)
+	if s.eng.PauseState().Paused {
+		text = "# netgate: protection paused, nothing is filtered\n"
+	}
 	changed := text != s.ruleset || !s.loaded
 	if changed {
 		s.touched = true

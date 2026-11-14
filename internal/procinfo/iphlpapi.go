@@ -25,10 +25,11 @@ var iphlpRowSize = [...]int{iphlpTCP4: 24, iphlpTCP6: 56, iphlpUDP4: 12, iphlpUD
 const iphlpListen = 2
 
 type iphlpRow struct {
-	Addr  netip.Addr // local address
-	Port  uint16     // local port
-	PID   uint32
-	State uint32 // MIB_TCP_STATE; 0 for UDP
+	Addr   netip.Addr // local address
+	Port   uint16     // local port
+	PID    uint32
+	State  uint32     // MIB_TCP_STATE; 0 for UDP
+	Remote netip.Addr // TCP only
 }
 
 // parseIphlpTable decodes a table filled in by GetExtendedTcpTable or
@@ -52,11 +53,13 @@ func parseIphlpTable(b []byte, kind iphlpKind) ([]iphlpRow, error) {
 			rows[i] = iphlpRow{
 				State: binary.LittleEndian.Uint32(r[0:]), Addr: netip.AddrFrom4([4]byte(r[4:8])),
 				Port: binary.BigEndian.Uint16(r[8:]), PID: binary.LittleEndian.Uint32(r[20:]),
+				Remote: netip.AddrFrom4([4]byte(r[12:16])),
 			}
 		case iphlpTCP6: // ucLocalAddr[16], dwLocalScopeId, dwLocalPort, ucRemoteAddr[16], dwRemoteScopeId, dwRemotePort, dwState, dwOwningPid
 			rows[i] = iphlpRow{
 				Addr: netip.AddrFrom16([16]byte(r[0:16])), Port: binary.BigEndian.Uint16(r[20:]),
 				State: binary.LittleEndian.Uint32(r[48:]), PID: binary.LittleEndian.Uint32(r[52:]),
+				Remote: netip.AddrFrom16([16]byte(r[24:40])),
 			}
 		case iphlpUDP4: // dwLocalAddr, dwLocalPort, dwOwningPid
 			rows[i] = iphlpRow{

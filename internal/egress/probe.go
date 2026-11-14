@@ -119,6 +119,9 @@ func parseEcho(body []byte) (ip netip.Addr, country string, err error) {
 	if len(body) == 0 {
 		return netip.Addr{}, "", errors.New("empty response")
 	}
+	if body[0] != '{' && bytes.Contains(body, []byte("ip=")) {
+		return parseTrace(body)
+	}
 	if body[0] != '{' {
 		ip, err := netip.ParseAddr(string(body))
 		if err != nil {
@@ -160,8 +163,35 @@ func parseEcho(body []byte) (ip netip.Addr, country string, err error) {
 	return ip, "", nil
 }
 
+// parseTrace reads Cloudflare's /cdn-cgi/trace "key=value" lines:
+// ip=187.13.74.130 and loc=NL (XX means unknown, T1 means Tor).
+func parseTrace(body []byte) (ip netip.Addr, country string, err error) {
+	for _, line := range strings.Split(string(body), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ip":
+			a, err := netip.ParseAddr(v)
+			if err != nil {
+				return netip.Addr{}, "", fmt.Errorf("invalid IP %q in trace", v)
+			}
+			ip = a.Unmap()
+		case "loc":
+			if cc := strings.ToUpper(v); isCountryCode(cc) {
+				country = cc
+			}
+		}
+	}
+	if !ip.IsValid() {
+		return netip.Addr{}, "", errors.New("no IP address in trace response")
+	}
+	return ip, country, nil
+}
+
 func isCountryCode(s string) bool {
-	return len(s) == 2 && 'A' <= s[0] && s[0] <= 'Z' && 'A' <= s[1] && s[1] <= 'Z'
+	return len(s) == 2 && 'A' <= s[0] && s[0] <= 'Z' && 'A' <= s[1] && s[1] <= 'Z' && s != "XX"
 }
 
 func truncate(b []byte, n int) string {

@@ -115,9 +115,13 @@ func cmdService(args []string) error {
 		if exe, err = filepath.EvalSymlinks(exe); err != nil {
 			return err
 		}
+		if exe, err = installBinary(exe); err != nil {
+			return fmt.Errorf("copy the program for the service: %w", err)
+		}
 		if err := service.Install(exe, []string{"run", "-config", absCfg}); err != nil {
 			return err
 		}
+		removeOldBinaries(exe)
 		fmt.Printf("installed: %s run -config %s\nit starts at boot; open the UI with `netgate ui -config %s`\n", exe, absCfg, absCfg)
 		if !cfg.Firewall.Enabled {
 			fmt.Println("note: firewall.enabled is false, so only proxy/jail traffic is checked")

@@ -52,24 +52,17 @@ func OwnerOf(proto string, local netip.AddrPort) (*Process, error) {
 	return ByPID(pid)
 }
 
-// findPID walks a pcblist_n dump: an xinpgen header, then for every socket a
-// group of records (xinpcb_n, xsocket_n, buffers, stats[, xtcpcb_n]).
+// findPID walks a pcblist_n dump for the socket bound to local.
 func findPID(buf []byte, local netip.AddrPort) (int, error) {
 	if len(buf) < 4 {
 		return 0, errors.New("procinfo: empty pcb list")
 	}
 	want := local.Addr().Unmap()
-	off := roundup8(int(binary.NativeEndian.Uint32(buf)))
 	matched := false
-	for off+8 <= len(buf) {
-		n := int(binary.NativeEndian.Uint32(buf[off:]))
-		kind := binary.NativeEndian.Uint32(buf[off+4:])
-		if n < 8 || off+n > len(buf) {
-			break
-		}
-		rec := buf[off : off+n]
+	found := 0
+	walkPCB(buf, func(kind uint32, rec []byte) bool {
 		switch {
-		case kind == xsoInpcb && n >= inpMinLen:
+		case kind == xsoInpcb && len(rec) >= inpMinLen:
 			matched = false
 			if binary.BigEndian.Uint16(rec[inpLport:]) != local.Port() {
 				break
@@ -81,19 +74,44 @@ func findPID(buf []byte, local netip.AddrPort) (int, error) {
 				addr = netip.AddrFrom16([16]byte(rec[inpLaddr6 : inpLaddr6+16]))
 			}
 			matched = addr.IsValid() && (addr == want || addr.IsUnspecified() || !want.IsValid())
-		case kind == xsoSocket && n >= soMinLen && matched:
+		case kind == xsoSocket && len(rec) >= soMinLen && matched:
 			pid := int(int32(binary.NativeEndian.Uint32(rec[soLastPID:])))
 			if pid <= 0 {
 				pid = int(int32(binary.NativeEndian.Uint32(rec[soEPID:])))
 			}
 			if pid > 0 {
-				return pid, nil
+				found = pid
+				return false
 			}
 			matched = false
 		}
-		off += roundup8(n)
+		return true
+	})
+	if found > 0 {
+		return found, nil
 	}
 	return 0, fmt.Errorf("procinfo: no socket owns %s", local)
+}
+
+// walkPCB calls fn for every record of a pcblist_n dump: an xinpgen header,
+// then for every socket a group of records (xinpcb_n, xsocket_n, buffers,
+// stats[, xtcpcb_n]). fn returns false to stop.
+func walkPCB(buf []byte, fn func(kind uint32, rec []byte) bool) {
+	if len(buf) < 4 {
+		return
+	}
+	off := roundup8(int(binary.NativeEndian.Uint32(buf)))
+	for off+8 <= len(buf) {
+		n := int(binary.NativeEndian.Uint32(buf[off:]))
+		kind := binary.NativeEndian.Uint32(buf[off+4:])
+		if n < 8 || off+n > len(buf) {
+			return
+		}
+		if !fn(kind, buf[off:off+n]) {
+			return
+		}
+		off += roundup8(n)
+	}
 }
 
 // ByPID returns the process with its ancestor chain.

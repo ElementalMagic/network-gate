@@ -10,11 +10,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"netgate/internal/eventlog"
 	"netgate/internal/geo"
 	"netgate/internal/policy"
+	"netgate/internal/service"
 	"netgate/internal/sysproxy"
 )
 
@@ -31,6 +35,7 @@ const usage = `netgate — blocks traffic to watched destinations unless it leav
 
 Usage:
   netgate run    [-config netgate.yaml] [-system-proxy]   start the daemon: proxy, firewall (if enabled), web UI
+  netgate launch [-config file]                           one click: install/start the service if needed, open the web UI
   netgate ui     [-config netgate.yaml]                   open the web UI
   netgate check  [-config netgate.yaml] host[:port]       evaluate a destination without connecting
   netgate status [-config netgate.yaml]                   show real and visible country
@@ -45,6 +50,12 @@ Usage:
 var defaultRouteProbes = []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}
 
 func main() {
+	if isClickLaunch() {
+		if err := cmdLaunch(nil); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -55,6 +66,8 @@ func main() {
 		err = cmdRun(args)
 	case "ui":
 		err = cmdUI(args)
+	case "launch":
+		err = cmdLaunch(args)
 	case "jail":
 		err = cmdJail(args)
 	case "shell":
@@ -91,6 +104,17 @@ type app struct {
 	engine *policy.Engine
 }
 
+// openServiceLog appends to path, starting over once it exceeds 20 MB.
+func openServiceLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(path); err == nil && st.Size() > 20<<20 {
+		_ = os.Rename(path, path+".1")
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+}
+
 func newFlags(name string) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	return fs, fs.String("config", "netgate.yaml", "path to the config file")
@@ -111,7 +135,15 @@ func setup(cfgPath string, withEvents bool) (*app, error) {
 	}
 	var level slog.Level
 	_ = level.UnmarshalText([]byte(cfg.Log.Level))
-	a := &app{cfg: cfg, log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
+	var out io.Writer = os.Stderr
+	if service.IsService() && runtime.GOOS == "windows" {
+		// The Windows service manager discards console output (launchd on
+		// macOS redirects it to /var/log/netgate.log itself).
+		if f, err := openServiceLog(cfg.Resolve("logs/netgate.log")); err == nil {
+			out = f
+		}
+	}
+	a := &app{cfg: cfg, log: slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))}
 
 	if mmdb, err := geo.OpenMMDB(cfg.Resolve(cfg.Geo.MMDB)); err == nil {
 		a.db, a.dbInfo = mmdb, mmdb.BuildInfo()
@@ -125,6 +157,7 @@ func setup(cfgPath string, withEvents bool) (*app, error) {
 		ProbeTimeout:    time.Duration(cfg.Egress.ProbeTimeout),
 		Providers:       cfg.Egress.Providers,
 		SourceInterface: cfg.Egress.SourceInterface,
+		PreferDB:        cfg.Geo.Prefer == "mmdb",
 		Logger:          a.log,
 	}, a.db)
 

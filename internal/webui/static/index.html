@@ -24,7 +24,22 @@
     <a href="#check" data-tab="check">Проверка</a>
   </nav>
   <div class="health" id="health" role="status" aria-live="polite"><span class="dot"></span><span class="health-text">Подключение…</span></div>
+  <div class="pause" id="pause">
+    <button type="button" class="btn" id="pause-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="pause-menu">Пауза</button>
+    <div class="pause-menu" id="pause-menu" role="menu" hidden>
+      <button type="button" role="menuitem" data-minutes="15">На 15 минут</button>
+      <button type="button" role="menuitem" data-minutes="60">На 1 час</button>
+      <button type="button" role="menuitem" data-minutes="0">До возобновления</button>
+    </div>
+  </div>
 </header>
+
+<div class="pausebar" id="pausebar" role="alert" hidden>
+  <div class="pausebar-inner">
+    <span><strong>Защита на паузе</strong> <span id="pausebar-text"></span></span>
+    <button type="button" class="btn primary" id="resume-btn">Возобновить защиту</button>
+  </div>
+</div>
 
 <div class="savebar" id="savebar" hidden>
   <div class="savebar-inner">
@@ -50,5 +65,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <dialog id="rule-dialog" class="dialog" aria-labelledby="rule-dialog-title"></dialog>
+<dialog id="apps-dialog" class="dialog picker-dialog" aria-labelledby="apps-dialog-title"></dialog>
 </body>
 </html>

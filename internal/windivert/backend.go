@@ -38,10 +38,11 @@ import (
 const Name = "windivert"
 
 // Filter is the WinDivert filter of the backend's single NETWORK-layer
-// handle: outgoing TCP SYNs and non-DNS UDP datagrams, plus incoming DNS
-// responses. Loopback traffic (anything from this machine to itself) is
+// handle: every outgoing TCP packet and non-DNS UDP datagram (so connections
+// opened before netgate started, and connections whose verdict changes, are
+// enforced too), plus incoming DNS responses. Loopback traffic (anything from this machine to itself) is
 // never diverted.
-const Filter = "(outbound and !loopback and ((tcp and tcp.Syn and !tcp.Ack) or (udp and udp.DstPort != 53)))" +
+const Filter = "(outbound and !loopback and (tcp or (udp and udp.DstPort != 53)))" +
 	" or (inbound and !loopback and udp and udp.SrcPort == 53)"
 
 const (
@@ -64,6 +65,8 @@ type Backend struct {
 	dllPath string
 	dns     *dnsmap.Map
 	decide  func(context.Context, policy.Flow) policy.FlowVerdict
+	// recheck re-evaluates a decided flow; nil = use decide.
+	recheck func(context.Context, policy.Flow, bool) policy.FlowVerdict
 	// ownerPID finds the process owning a local endpoint quickly enough
 	// for the receive loop; process resolves the details off the loop.
 	ownerPID func(proto string, local netip.AddrPort) (int, error)
@@ -77,7 +80,7 @@ type Backend struct {
 	err    string
 	driver string // driver version, e.g. "2.2"
 	stats  struct {
-		decided, allowed, blocked, dnsAnswers, queueDrops, sendErrors atomic.Int64
+		decided, allowed, blocked, rechecks, cut, dnsAnswers, queueDrops, sendErrors atomic.Int64
 	}
 }
 
@@ -94,7 +97,7 @@ func New(o Options) *Backend {
 		b.log = slog.Default()
 	}
 	if o.Engine != nil {
-		b.decide, b.dns = o.Engine.DecideFlow, o.Engine.DNS()
+		b.decide, b.recheck, b.dns = o.Engine.DecideFlow, o.Engine.RecheckFlow, o.Engine.DNS()
 	}
 	return b
 }
@@ -111,6 +114,8 @@ func (b *Backend) Status() backend.Status {
 		"flows_allowed": b.stats.allowed.Load(),
 		"flows_blocked": b.stats.blocked.Load(),
 		"flows_tracked": b.flows.len(),
+		"rechecks":      b.stats.rechecks.Load(),
+		"flows_cut":     b.stats.cut.Load(), // open connections blocked after a re-check
 		"dns_answers":   b.stats.dnsAnswers.Load(),
 		"queue_drops":   b.stats.queueDrops.Load(),
 		"send_errors":   b.stats.sendErrors.Load(),
@@ -145,10 +150,12 @@ var (
 	ErrTruncated = errors.New("windivert: packet larger than the receive buffer")
 )
 
-// job is a new flow waiting for a verdict.
+// job is a flow waiting for a verdict or a re-check.
 type job struct {
-	key flowKey
-	pid int // 0 if unknown
+	key        flowKey
+	pid        int  // 0 if unknown
+	recheck    bool // re-evaluate a decided flow
+	wasAllowed bool // its current verdict
 }
 
 // serve processes packets from h until it is shut down, then waits for the
@@ -215,12 +222,25 @@ func (b *Backend) handlePacket(h handle, jobs chan<- job, pkt []byte, addr *Addr
 		b.send(h, pkt, addr)
 		return
 	}
-	if p.Proto == packet.ProtoTCP && p.TCPFlags&(packet.FlagSYN|packet.FlagACK) != packet.FlagSYN || isLocal(p.Dst.Addr()) {
+	if isLocal(p.Dst.Addr()) {
 		b.send(h, pkt, addr)
 		return
 	}
 	k := flowKey{proto: uint8(p.Proto), src: p.Src, dst: p.Dst}
-	switch b.flows.packet(k, pkt, addr, now) {
+	v := b.flows.packet(k, pkt, addr, now)
+	if v.recheck {
+		allowed := v.act == actPass
+		if v.pid != 0 && v.pid == b.selfPID {
+			b.flows.rechecked(k, allowed, now) // netgate's own flows stay allowed
+		} else {
+			select {
+			case jobs <- job{key: k, pid: v.pid, recheck: true, wasAllowed: allowed}:
+			default: // busy: keep the verdict, try again later
+				b.flows.rechecked(k, allowed, now)
+			}
+		}
+	}
+	switch v.act {
 	case actPass:
 		b.send(h, pkt, addr)
 	case actReset:
@@ -240,7 +260,7 @@ func (b *Backend) handlePacket(h handle, jobs chan<- job, pkt []byte, addr *Addr
 		// netgate's own traffic (egress probes, geo downloads) must never
 		// wait for a decision that may itself depend on it.
 		if pid != 0 && pid == b.selfPID {
-			b.release(h, b.flows.settle(k, true, now))
+			b.release(h, b.flows.settle(k, true, pid, now))
 			return
 		}
 		select {
@@ -262,11 +282,25 @@ func (b *Backend) decideFlow(ctx context.Context, h handle, j job) {
 				b.log.Debug("windivert: process lookup failed", "pid", j.pid, "err", err)
 			}
 		}
-		v := b.decide(ctx, policy.Flow{
-			Backend: Name, Proto: j.key.protoName(), Src: j.key.src, Dst: j.key.dst, Process: proc,
-		})
+		f := policy.Flow{Backend: Name, Proto: j.key.protoName(), Src: j.key.src, Dst: j.key.dst, Process: proc}
+		if j.recheck {
+			var v policy.FlowVerdict
+			if b.recheck != nil {
+				v = b.recheck(ctx, f, j.wasAllowed)
+			} else {
+				v = b.decide(ctx, f)
+			}
+			if ctx.Err() == nil {
+				b.stats.rechecks.Add(1)
+				if b.flows.rechecked(j.key, v.Allow, b.now()) {
+					b.stats.cut.Add(1) // its next packet gets a RST
+				}
+			}
+			return
+		}
+		v := b.decide(ctx, f)
 		if ctx.Err() == nil {
-			b.apply(h, j.key, v.Allow)
+			b.apply(h, j.key, v.Allow, j.pid)
 			return
 		}
 	}
@@ -275,8 +309,8 @@ func (b *Backend) decideFlow(ctx context.Context, h handle, j job) {
 	b.release(h, b.flows.forget(j.key))
 }
 
-func (b *Backend) apply(h handle, k flowKey, allow bool) {
-	pkts := b.flows.settle(k, allow, b.now())
+func (b *Backend) apply(h handle, k flowKey, allow bool, pid int) {
+	pkts := b.flows.settle(k, allow, pid, b.now())
 	b.stats.decided.Add(1)
 	if allow {
 		b.stats.allowed.Add(1)
@@ -295,9 +329,10 @@ func (b *Backend) release(h handle, pkts []held) {
 	}
 }
 
-// reset answers an outbound SYN with an inbound RST on the same interface.
-func (b *Backend) reset(h handle, syn []byte, addr *Address) {
-	rst, err := buildRST(syn)
+// reset answers an outbound TCP packet (SYN or mid-connection) with an
+// inbound RST on the same interface, so the application fails at once.
+func (b *Backend) reset(h handle, pkt []byte, addr *Address) {
+	rst, err := buildRST(pkt)
 	if err != nil {
 		b.log.Debug("windivert: cannot build RST", "err", err)
 		return

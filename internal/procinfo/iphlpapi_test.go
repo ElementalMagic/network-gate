@@ -81,9 +81,9 @@ func TestParseIphlpTables(t *testing.T) {
 		want iphlpRow
 	}{
 		{"tcp4", iphlpTCP4, table(tcp4Row(3, ap("192.168.1.10:51234"), 200)),
-			iphlpRow{Addr: ap("192.168.1.10:51234").Addr(), Port: 51234, PID: 200, State: 3}},
+			iphlpRow{Addr: ap("192.168.1.10:51234").Addr(), Port: 51234, PID: 200, State: 3, Remote: netip.MustParseAddr("1.2.3.4")}},
 		{"tcp6", iphlpTCP6, table(tcp6Row(5, ap("[2001:db8::10]:51235"), 300)),
-			iphlpRow{Addr: ap("[2001:db8::10]:1").Addr(), Port: 51235, PID: 300, State: 5}},
+			iphlpRow{Addr: ap("[2001:db8::10]:1").Addr(), Port: 51235, PID: 300, State: 5, Remote: netip.MustParseAddr("2600::1")}},
 		{"udp4", iphlpUDP4, table(udp4Row(ap("0.0.0.0:5353"), 400)),
 			iphlpRow{Addr: netip.IPv4Unspecified(), Port: 5353, PID: 400}},
 		{"udp6", iphlpUDP6, table(udp6Row(ap("[::]:443"), 500)),

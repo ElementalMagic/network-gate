@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	tcpVerdictTTL = 30 * time.Second // SYN retransmits and port reuse
-	udpIdleTTL    = 60 * time.Second // refreshed by every packet
-	maxHeldUDP    = 32               // packets kept per pending UDP flow
-	maxFlows      = 65536
+	// recheckEvery: decided flows are re-evaluated this often while they are
+	// active, so an open connection is cut when the VPN changes country.
+	recheckEvery = 10 * time.Second
+	idleTTL      = 2 * time.Minute // decided flows without packets are forgotten
+	maxHeldUDP   = 32              // packets kept per pending UDP flow
+	maxFlows     = 65536
 )
 
 type flowKey struct {
@@ -42,9 +44,12 @@ const (
 )
 
 type flow struct {
-	state   flowState
-	held    []held
-	expires time.Time // unused while pending
+	state      flowState
+	held       []held
+	pid        int       // owner, 0 if unknown
+	lastSeen   time.Time // last packet
+	checkAt    time.Time // next re-evaluation of a decided flow
+	rechecking bool      // a re-evaluation is in flight
 }
 
 // action tells the receive loop what to do with a captured packet.
@@ -59,10 +64,21 @@ const (
 	actOverflow               // dropped because a limit was hit
 )
 
+// verdict is the flow table's answer for one packet.
+type verdict struct {
+	act action
+	// recheck: the flow's verdict is due for re-evaluation. The packet is
+	// still handled by the current verdict (no added latency); the caller
+	// must schedule a re-check and report it with rechecked.
+	recheck bool
+	pid     int
+}
+
 // flowTable remembers per-5-tuple verdicts and holds packets of flows whose
-// verdict is pending. TCP flows are only ever seen as SYNs, so a pending
-// TCP flow keeps its first SYN and drops retransmits; a pending UDP flow
-// keeps up to maxHeldUDP datagrams.
+// verdict is pending. Every outbound TCP packet is seen, so connections that
+// existed before netgate started are decided on their next packet. A pending
+// TCP flow keeps its first packet and drops the rest (TCP retransmits them);
+// a pending UDP flow keeps up to maxHeldUDP datagrams.
 type flowTable struct {
 	mu    sync.Mutex
 	flows map[flowKey]*flow
@@ -71,11 +87,11 @@ type flowTable struct {
 func newFlowTable() *flowTable { return &flowTable{flows: map[flowKey]*flow{}} }
 
 // packet classifies one captured outbound packet. data is copied if held.
-func (t *flowTable) packet(k flowKey, data []byte, addr *Address, now time.Time) action {
+func (t *flowTable) packet(k flowKey, data []byte, addr *Address, now time.Time) verdict {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.flows[k]
-	if f != nil && f.state != statePending && !now.Before(f.expires) {
+	if f != nil && f.state != statePending && now.Sub(f.lastSeen) >= idleTTL {
 		delete(t.flows, k)
 		f = nil
 	}
@@ -83,39 +99,42 @@ func (t *flowTable) packet(k flowKey, data []byte, addr *Address, now time.Time)
 		if len(t.flows) >= maxFlows {
 			t.gcLocked(now)
 			if len(t.flows) >= maxFlows {
-				return actOverflow
+				return verdict{act: actOverflow}
 			}
 		}
-		t.flows[k] = &flow{held: []held{{data: clone(data), addr: *addr}}}
-		return actDecide
+		t.flows[k] = &flow{held: []held{{data: clone(data), addr: *addr}}, lastSeen: now}
+		return verdict{act: actDecide}
+	}
+	f.lastSeen = now
+	v := verdict{pid: f.pid}
+	if f.state != statePending && !f.rechecking && !now.Before(f.checkAt) {
+		f.rechecking = true
+		v.recheck = true
 	}
 	switch f.state {
 	case statePending:
 		if k.proto == packet.ProtoTCP {
-			return actDrop
+			v.act = actDrop
+		} else if len(f.held) >= maxHeldUDP {
+			v.act = actOverflow
+		} else {
+			f.held = append(f.held, held{data: clone(data), addr: *addr})
+			v.act = actHeld
 		}
-		if len(f.held) >= maxHeldUDP {
-			return actOverflow
-		}
-		f.held = append(f.held, held{data: clone(data), addr: *addr})
-		return actHeld
 	case stateAllowed:
-		if k.proto == packet.ProtoUDP {
-			f.expires = now.Add(udpIdleTTL)
-		}
-		return actPass
+		v.act = actPass
 	default:
+		v.act = actDrop
 		if k.proto == packet.ProtoTCP {
-			return actReset
+			v.act = actReset
 		}
-		f.expires = now.Add(udpIdleTTL)
-		return actDrop
 	}
+	return v
 }
 
 // settle stores the verdict of a pending flow and returns its held packets
 // (nil if the flow is not pending).
-func (t *flowTable) settle(k flowKey, allow bool, now time.Time) []held {
+func (t *flowTable) settle(k flowKey, allow bool, pid int, now time.Time) []held {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.flows[k]
@@ -126,13 +145,31 @@ func (t *flowTable) settle(k flowKey, allow bool, now time.Time) []held {
 	if allow {
 		f.state = stateAllowed
 	}
-	f.expires = now.Add(tcpVerdictTTL)
-	if k.proto == packet.ProtoUDP {
-		f.expires = now.Add(udpIdleTTL)
-	}
+	f.pid = pid
+	f.lastSeen = now
+	f.checkAt = now.Add(recheckEvery)
 	h := f.held
 	f.held = nil
 	return h
+}
+
+// rechecked stores the result of a re-evaluation and reports whether the
+// flow went from allowed to blocked.
+func (t *flowTable) rechecked(k flowKey, allow bool, now time.Time) (nowBlocked bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.flows[k]
+	if f == nil || f.state == statePending {
+		return false
+	}
+	f.rechecking = false
+	f.checkAt = now.Add(recheckEvery)
+	was := f.state
+	f.state = stateBlocked
+	if allow {
+		f.state = stateAllowed
+	}
+	return was == stateAllowed && !allow
 }
 
 // forget removes a pending flow and returns its held packets.
@@ -147,7 +184,7 @@ func (t *flowTable) forget(k flowKey) []held {
 	return f.held
 }
 
-// gc drops expired verdicts.
+// gc drops idle decided flows.
 func (t *flowTable) gc(now time.Time) {
 	t.mu.Lock()
 	t.gcLocked(now)
@@ -156,7 +193,7 @@ func (t *flowTable) gc(now time.Time) {
 
 func (t *flowTable) gcLocked(now time.Time) {
 	for k, f := range t.flows {
-		if f.state != statePending && !now.Before(f.expires) {
+		if f.state != statePending && now.Sub(f.lastSeen) >= idleTTL {
 			delete(t.flows, k)
 		}
 	}

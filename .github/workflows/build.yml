@@ -1,0 +1,129 @@
+# Rebuilds netgate on every push to main:
+#   tests on macOS and Windows → Netgate.app + Windows zip → the rolling
+#   prerelease "latest-build" (stable download links). A v* tag publishes a
+#   normal release. Pull requests only test and build (artifacts, no release).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*'] # path filters are not evaluated for tag pushes, so tags always build
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Only PR runs are cancelled by a newer push; main/tag runs queue so a
+  # half-finished publish never leaves the release without files.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: macOS — тесты и Netgate.app
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: sh scripts/build-macos-app.sh
+      - name: Pack Netgate.app
+        # upload-artifact drops file permissions, so the bundle is zipped first.
+        # No extended attributes: they only add __MACOSX/ clutter, the signature does not need them.
+        run: ditto -c -k --norsrc --noextattr --keepParent dist/macos/Netgate.app netgate-macos.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netgate-macos
+          path: netgate-macos.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2 # the release keeps the files; artifacts only bridge to the publish job
+
+  windows-test:
+    name: Windows — тесты
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  windows-build:
+    name: Windows — сборка
+    # Cross-compiled on Linux: a Linux minute costs half of a Windows one.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: sh scripts/build-windows.sh
+      - name: Pack the Windows folder
+        run: cd dist/windows && zip -r -X ../../netgate-windows-x64.zip .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netgate-windows-x64
+          path: netgate-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  publish:
+    name: Публикация
+    needs: [macos, windows-test, windows-build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          ls -l release
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release create "$GITHUB_REF_NAME" release/*.zip \
+              --verify-tag --title "netgate $GITHUB_REF_NAME" --generate-notes
+            exit 0
+          fi
+          subject=${COMMIT_MESSAGE%%$'\n'*}
+          notes="Собрано автоматически из коммита ${GITHUB_SHA::7}: ${subject}
+
+          - **netgate-macos.zip** — Netgate.app для macOS (Apple Silicon и Intel)
+          - **netgate-windows-x64.zip** — netgate для Windows x64 (запускать netgate-app.exe)
+
+          Первый запуск скачанной сборки и обновление — в README, раздел «Автосборка».
+          Журнал сборки: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          # The rolling prerelease is recreated on the new commit; the asset
+          # names stay the same, so releases/download/latest-build/<file> links keep working.
+          gh release delete latest-build --yes --cleanup-tag || true
+          gh release create latest-build release/*.zip \
+            --prerelease --target "$GITHUB_SHA" --title "Последняя сборка" --notes "$notes"

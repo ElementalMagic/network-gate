@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"netgate/internal/config"
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
+	"netgate/internal/procinfo"
 	"netgate/internal/proxy"
 )
 
@@ -145,5 +147,78 @@ func TestDefaultActionCheck(t *testing.T) {
 	}
 	if d := decide(e, "printer.lan"); !d.Allow {
 		t.Errorf("LAN destinations bypass the default check: %+v", d)
+	}
+}
+
+func TestBrowserDoHBlocked(t *testing.T) {
+	e, _ := newEngine(t, testConfig)
+	chrome := &procinfo.Process{Ref: procinfo.Ref{PID: 7, Name: "chrome.exe"}}
+	helper := &procinfo.Process{Ref: procinfo.Ref{PID: 8, Name: "Google Chrome Helper"}}
+	curl := &procinfo.Process{Ref: procinfo.Ref{PID: 9, Name: "curl.exe"}}
+	flow := func(p *procinfo.Process, dst string) FlowVerdict {
+		return e.DecideFlow(context.Background(), Flow{Backend: "windivert", Proto: "tcp", Dst: netip.MustParseAddrPort(dst), Process: p})
+	}
+	for _, p := range []*procinfo.Process{chrome, helper} {
+		if v := flow(p, "1.1.1.1:443"); v.Allow || v.Rule != "browser-doh" {
+			t.Errorf("%s → 1.1.1.1:443 should be blocked as DoH: %+v", p.Name, v)
+		}
+	}
+	if v := flow(chrome, "8.8.8.8:53"); !v.Allow {
+		t.Errorf("plain DNS must stay allowed: %+v", v)
+	}
+	if v := flow(curl, "1.1.1.1:443"); !v.Allow {
+		t.Errorf("non-browser DoH must stay allowed: %+v", v)
+	}
+	e.Config().Firewall.AllowBrowserDoH = true
+	if v := flow(chrome, "1.1.1.1:443"); !v.Allow {
+		t.Errorf("allow_browser_doh must allow it: %+v", v)
+	}
+}
+
+func TestPause(t *testing.T) {
+	e, events := newEngine(t, testConfig)
+	changes := make(chan bool, 4)
+	e.OnPauseChange(func() { changes <- e.PauseState().Paused })
+
+	if d := decide(e, "v6only.test"); d.Allow {
+		t.Fatal("v6only.test must be blocked before the pause")
+	}
+	e.Pause(50 * time.Millisecond)
+	if <-changes != true {
+		t.Fatal("pause not announced")
+	}
+	if st := e.PauseState(); !st.Paused || st.Until.IsZero() {
+		t.Fatalf("state = %+v", st)
+	}
+	n := len(events.Recent(0))
+	if d := decide(e, "v6only.test"); !d.Allow || d.Reason != "protection is paused" {
+		t.Fatalf("paused engine must allow: %+v", d)
+	}
+	if d := decide(e, "tracker.example"); !d.Allow {
+		t.Fatalf("paused engine must allow block rules too: %+v", d)
+	}
+	if len(events.Recent(0)) != n {
+		t.Error("decisions during a pause must not flood the event log")
+	}
+	select { // automatic resume
+	case p := <-changes:
+		if p {
+			t.Fatal("expected resume")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pause did not expire")
+	}
+	if d := decide(e, "v6only.test"); d.Allow {
+		t.Fatal("blocking must come back after the pause")
+	}
+
+	e.Pause(0) // until resumed by hand
+	<-changes
+	if st := e.PauseState(); !st.Paused || !st.Until.IsZero() {
+		t.Fatalf("indefinite pause state = %+v", st)
+	}
+	e.Resume()
+	if <-changes || e.PauseState().Paused {
+		t.Fatal("resume failed")
 	}
 }

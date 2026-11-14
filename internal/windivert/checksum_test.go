@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"net/netip"
 	"testing"
 
 	"netgate/internal/packet"
@@ -129,5 +130,36 @@ func TestBuildRSTRejectsNonSYN(t *testing.T) {
 	}
 	if _, err := buildRST(nil); err == nil {
 		t.Error("empty packet accepted")
+	}
+}
+
+func TestBuildRSTMidConnection(t *testing.T) {
+	src, dst := netip.MustParseAddrPort("10.0.0.2:50000"), netip.MustParseAddrPort("104.18.32.47:443")
+	for _, flags := range []uint8{packet.FlagACK, packet.FlagACK | packet.FlagFIN} {
+		out := make([]byte, 40, 45)
+		out[0], out[8], out[9] = 0x45, 64, packet.ProtoTCP
+		binary.BigEndian.PutUint16(out[2:], 45)
+		copy(out[12:], src.Addr().AsSlice())
+		copy(out[16:], dst.Addr().AsSlice())
+		binary.BigEndian.PutUint16(out[20:], src.Port())
+		binary.BigEndian.PutUint16(out[22:], dst.Port())
+		binary.BigEndian.PutUint32(out[24:], 7000) // seq
+		binary.BigEndian.PutUint32(out[28:], 9000) // ack
+		out[32], out[33] = 5<<4, flags
+		out = append(out, "hello"...)
+		rst, err := buildRST(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAck := uint32(7005)
+		if flags&packet.FlagFIN != 0 {
+			wantAck++
+		}
+		if seq, ack := binary.BigEndian.Uint32(rst[24:]), binary.BigEndian.Uint32(rst[28:]); seq != 9000 || ack != wantAck {
+			t.Errorf("flags %#x: RST seq=%d ack=%d, want seq=9000 ack=%d", flags, seq, ack, wantAck)
+		}
+		if Checksum(rst[:20]) != 0 || transportChecksum(dst.Addr(), src.Addr(), packet.ProtoTCP, rst[20:]) != 0 {
+			t.Error("bad checksums")
+		}
 	}
 }
