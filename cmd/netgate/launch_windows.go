@@ -2,11 +2,8 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"syscall"
 
 	"golang.org/x/sys/windows"
 
@@ -26,7 +23,6 @@ func installServiceElevated(exe, cfgPath string) error {
 		}
 		return fmt.Errorf("не удалось запустить установку службы: %w", err)
 	}
-	ensureDesktopShortcut(exe)
 	return nil
 }
 
@@ -40,23 +36,4 @@ func showError(msg string) {
 	text, _ := windows.UTF16PtrFromString(msg)
 	title, _ := windows.UTF16PtrFromString("netgate")
 	windows.MessageBox(0, text, title, windows.MB_OK|windows.MB_ICONERROR)
-}
-
-// ensureDesktopShortcut puts a "netgate" shortcut to this executable on the
-// desktop, so the next start is one click.
-func ensureDesktopShortcut(exe string) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
-	lnk := filepath.Join(home, "Desktop", "netgate.lnk")
-	if _, err := os.Stat(lnk); err == nil {
-		return
-	}
-	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	ps := fmt.Sprintf(`$s=(New-Object -COM WScript.Shell).CreateShortcut(%s);$s.TargetPath=%s;$s.WorkingDirectory=%s;$s.Description='netgate';$s.Save()`,
-		q(lnk), q(exe), q(filepath.Dir(exe)))
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Run()
 }

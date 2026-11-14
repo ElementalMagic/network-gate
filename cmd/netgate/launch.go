@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,8 +16,10 @@ import (
 	"time"
 
 	"netgate"
+	"netgate/internal/backend"
 	"netgate/internal/config"
 	"netgate/internal/geo"
+	"netgate/internal/policy"
 )
 
 // cmdLaunch is what the clickable app / desktop shortcut runs: make sure the
@@ -37,45 +41,82 @@ func cmdLaunch(args []string) error {
 }
 
 func launch(cfgPath string, openUI bool) error {
+	cfg, err := launchConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	exe, err := selfPath()
+	if err != nil {
+		return err
+	}
+	if running, ok := daemonVersion(cfg); !ok || running != fullVersion() {
+		// Not running, or running an older build of netgate: (re)install.
+		// A tray icon of another build would announce the restart as a
+		// failure, so it goes first; this build's icon replaces it.
+		closedTray := stopOtherTray(exe)
+		if err := installService(cfg, exe); err != nil {
+			if closedTray {
+				startTray(cfg, exe, false) // keep showing whatever still runs
+			}
+			return err
+		}
+		ensureShortcuts(exe)
+	}
+	startTray(cfg, exe, true)
+	if !openUI {
+		return nil
+	}
+	return openUIInBrowser(cfg)
+}
+
+// launchConfig loads the config at cfgPath (default: the per-user netgate
+// folder), creating it on the first start.
+func launchConfig(cfgPath string) (*config.Config, error) {
 	if cfgPath == "" {
 		dir, err := appDir()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cfgPath = filepath.Join(dir, "netgate.yaml")
 	}
 	if err := ensureConfig(cfgPath); err != nil {
-		return fmt.Errorf("не удалось создать настройки %s: %w", cfgPath, err)
+		return nil, fmt.Errorf("не удалось создать настройки %s: %w", cfgPath, err)
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return fmt.Errorf("ошибка в настройках: %w", err)
+		return nil, fmt.Errorf("ошибка в настройках: %w", err)
+	}
+	if abs, err := filepath.Abs(cfg.Path); err == nil {
+		cfg.Path = abs
 	}
 	if cfg.UI.Listen == "off" {
-		return errors.New("веб-интерфейс выключен в настройках (ui.listen: off)")
+		return nil, errors.New("веб-интерфейс выключен в настройках (ui.listen: off)")
 	}
 	ensureGeoDB(cfg)
+	return cfg, nil
+}
 
-	if running, ok := daemonVersion(cfg); !ok || running != fullVersion() {
-		// Not running, or running an older build of netgate: (re)install.
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		if exe, err = filepath.EvalSymlinks(exe); err != nil {
-			return err
-		}
-		// Installing the service also (re)starts it with this binary and config.
-		if err := installServiceElevated(exe, cfg.Path); err != nil {
-			return err
-		}
-		if !waitVersion(cfg, fullVersion(), 60*time.Second) {
-			return fmt.Errorf("netgate не запустился за минуту. Журнал: %s", serviceLogHint(cfg))
-		}
+func selfPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
-	if !openUI {
-		return nil
+	return filepath.EvalSymlinks(exe)
+}
+
+// installService installs (or reinstalls) and starts the service with exe
+// and cfg, asking for administrator rights, and waits until it answers.
+func installService(cfg *config.Config, exe string) error {
+	if err := installServiceElevated(exe, cfg.Path); err != nil {
+		return err
 	}
+	if !waitVersion(cfg, fullVersion(), 60*time.Second) {
+		return fmt.Errorf("netgate не запустился за минуту. Журнал: %s", serviceLogHint(cfg))
+	}
+	return nil
+}
+
+func openUIInBrowser(cfg *config.Config) error {
 	url, err := loginURL(cfg)
 	if err != nil {
 		return err
@@ -135,26 +176,75 @@ func ensureGeoDB(cfg *config.Config) {
 // nothing answers, or a netgate with another config (another token) does —
 // reinstalling the service with this config replaces it.
 func daemonVersion(cfg *config.Config) (string, bool) {
-	c := http.Client{Timeout: 2 * time.Second}
-	req, _ := http.NewRequest(http.MethodGet, "http://"+cfg.UI.Listen+"/api/status", nil)
-	if tok, err := readToken(cfg); err == nil {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	resp, err := c.Do(req)
+	st, err := fetchStatus(cfg)
 	if err != nil {
 		return "", false
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	var st struct {
-		Version string `json:"version"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
-		return "", false
-	}
 	return st.Version, true
+}
+
+// daemonStatus is the part of /api/status the launcher and the tray read.
+type daemonStatus struct {
+	Version   string            `json:"version"`
+	RuleCount int               `json:"rule_count"`
+	Backends  []backend.Status  `json:"backends"`
+	Pause     policy.PauseState `json:"pause"`
+}
+
+// errUnauthorized: a netgate answers, but not with this config's token.
+var errUnauthorized = errors.New("netgate answers with another access key")
+
+var daemonHTTP = &http.Client{Timeout: 2 * time.Second}
+
+func fetchStatus(cfg *config.Config) (*daemonStatus, error) {
+	var st daemonStatus
+	if err := daemonCall(cfg, http.MethodGet, "/api/status", nil, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// daemonCall sends an API request with the web UI token; body, if not nil,
+// is sent as JSON, and the answer is decoded into out, if not nil.
+func daemonCall(cfg *config.Config, method, path string, body, out any) error {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://"+cfg.UI.Listen+path, rd)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if tok, err := readToken(cfg); err == nil {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := daemonHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return errUnauthorized
+	case resp.StatusCode != http.StatusOK:
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&e) == nil && e.Error != "" {
+			return errors.New(e.Error)
+		}
+		return fmt.Errorf("%s %s: %s", method, path, resp.Status)
+	case out != nil:
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
 }
 
 func waitVersion(cfg *config.Config, want string, d time.Duration) bool {

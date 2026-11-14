@@ -131,6 +131,7 @@ func cmdService(args []string) error {
 		if err := service.Uninstall(); err != nil {
 			return err
 		}
+		afterUninstall()
 		fmt.Println("service removed")
 		return nil
 	}

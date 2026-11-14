@@ -38,6 +38,7 @@ Usage:
   netgate run    [-config netgate.yaml] [-system-proxy]   start the daemon: proxy, firewall (if enabled), web UI
   netgate launch [-config file]                           one click: install/start the service if needed, open the web UI
   netgate ui     [-config netgate.yaml]                   open the web UI
+  netgate tray   [-config file]                           Windows: icon in the notification area (state, pause, open the UI)
   netgate check  [-config netgate.yaml] host[:port]       evaluate a destination without connecting
   netgate status [-config netgate.yaml]                   show real and visible country
   netgate jail   [-config netgate.yaml] -- cmd [args]     macOS: run a program whose only network path is netgate
@@ -69,6 +70,8 @@ func main() {
 		err = cmdUI(args)
 	case "launch":
 		err = cmdLaunch(args)
+	case "tray":
+		err = cmdTray(args)
 	case "jail":
 		err = cmdJail(args)
 	case "shell":
