@@ -429,8 +429,9 @@ func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface 
 		}
 	}
 	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr, gated)
-	// A completed lookup can still produce a denied verdict.
-	probed = (!needVisible || vis != nil) && (!needSource || src != nil)
+	// A completed lookup can still produce a denied verdict. With the gate
+	// on, a fallback answer does not complete verification of this path.
+	probed = (!needVisible || vis != nil && (!gated || vis.Family == family)) && (!needSource || src != nil)
 	return allow, reason, vis, probed
 }
 

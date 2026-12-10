@@ -418,6 +418,7 @@ func TestSessionAppRedirect(t *testing.T) {
 
 func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
 	cfg.OnUnknownCountry = config.ActionAllow
 	prober := &fakeProber{}
 	prober.set("utun16", "DE")
@@ -638,6 +639,7 @@ func TestSleepRevocationInterruptsAndRetriesRuleLoads(t *testing.T) {
 
 func TestWakeClosesRulesAfterUnconfirmedSleep(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
 	prober := &fakeProber{}
 	prober.set("utun16", "DE")
 	eng := policy.New(cfg, prober, nil, nil, discard)
@@ -683,6 +685,7 @@ func (p *slowFamilyProber) Interface(ctx context.Context, iface string, family i
 
 func TestWakeAppliesReadyIPv4WhileIPv6IsPending(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
 	prober := &slowFamilyProber{fakeProber: &fakeProber{}, release: make(chan struct{})}
 	prober.set("utun16", "DE")
 	eng := policy.New(cfg, prober, nil, nil, discard)
@@ -723,6 +726,7 @@ func TestGateOffEndsFastRecoveryAfterFirstVerdictRound(t *testing.T) {
 
 func TestRouteChangeDiscardsPreviouslyAllowedInterfaceVerdicts(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
 	prober := &fakeProber{}
 	prober.set("utun16", "DE")
 	eng := policy.New(cfg, prober, nil, nil, discard)
@@ -738,6 +742,7 @@ func TestRouteChangeDiscardsPreviouslyAllowedInterfaceVerdicts(t *testing.T) {
 }
 
 type retryFamilyProber struct {
+	fallback6 bool
 	*fakeProber
 	woke   atomic.Bool
 	calls4 atomic.Int32
@@ -747,8 +752,10 @@ type retryFamilyProber struct {
 func (p *retryFamilyProber) Interface(ctx context.Context, iface string, family int) (egress.Info, error) {
 	if p.woke.Load() {
 		if family == 6 {
-			p.calls6.Add(1)
-		} else if p.calls4.Add(1) == 1 {
+			if p.calls6.Add(1) == 1 && p.fallback6 {
+				return p.fakeProber.Interface(ctx, iface, 4)
+			}
+		} else if p.calls4.Add(1) == 1 && !p.fallback6 {
 			return egress.Info{}, errors.New("IPv4 tunnel is still settling")
 		}
 	}
@@ -807,4 +814,59 @@ func TestSleepGateDisabledByReloadResumesFirewallVerdicts(t *testing.T) {
 	b.Reload()
 	// The daemon will not send PowerChange to pf for this configuration.
 	waitFor(t, "plain check verdict after disabling the gate", allowed)
+}
+
+func TestWakeRetriesIPv6AfterIPv4Fallback(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{
+		Mode: "apply", Gate: true, ExitIP: "192.0.2.200, 2001:db8::200", Zone: "Europe/Berlin",
+	}
+	prober := &retryFamilyProber{fakeProber: &fakeProber{}, fallback6: true}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return "" }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}})
+	allowed6 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet6 to <ng_r0>") }
+	waitFor(t, "initial IPv6 verdict", allowed6)
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	prober.woke.Store(true)
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fast IPv6 retry after IPv4 fallback", allowed6)
+	if got := prober.calls6.Load(); got != 2 {
+		t.Fatalf("IPv6 path: got %d attempts, want 2", got)
+	}
+}
+
+func TestLateSleepAfterGateOffReloadKeepsFirewallOpen(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "initial verdict", allowed)
+	// The power handler reads gate=true, then pf applies the config with gate off.
+	if !eng.Config().Timezone.GateEnabled() {
+		t.Fatal("expected the daemon to enqueue a sleep event")
+	}
+	next := testConfig(t)
+	next.Rules[0].Name = "reloaded"
+	eng.Update(next)
+	b.Reload()
+	waitFor(t, "gate-off config applied", func() bool {
+		rules := b.Status().Detail["rules"].([]ruleStatus)
+		return len(rules) > 0 && rules[0].Name == "reloaded" && allowed()
+	})
+	if err := b.PowerChange(ctx, true); err != nil || !allowed() {
+		t.Fatalf("late sleep closed gate-off check rules: error %v, open = %v", err, allowed())
+	}
 }

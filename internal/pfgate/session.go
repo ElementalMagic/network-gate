@@ -270,6 +270,9 @@ func (s *session) resolveInterval() time.Duration {
 func (s *session) loadConfig() {
 	cfg := s.eng.Config()
 	s.cfg = cfg
+	if !cfg.Timezone.GateEnabled() {
+		s.asleep, s.wakePending, s.retryUntil = false, false, time.Time{}
+	}
 	s.cancelVerdicts()
 	specs, skipped := selectRules(cfg)
 	s.specs = specs
@@ -323,11 +326,7 @@ func (s *session) redirectRules() *redirectRules {
 
 func (s *session) onConfig(ctx context.Context) {
 	s.log.Info("pf: configuration changed, resyncing")
-	hadGate := s.cfg.Timezone.GateEnabled()
 	s.loadConfig()
-	if hadGate && !s.cfg.Timezone.GateEnabled() {
-		s.asleep, s.wakePending, s.retryUntil = false, false, time.Time{}
-	}
 	s.pruneVerdicts()
 	s.logErr(s.apply(ctx, true))
 	s.resolveTick.Reset(s.resolveInterval())
@@ -448,6 +447,9 @@ func (s *session) cancelVerdicts() {
 func (s *session) onRevocation(ctx context.Context, r revokeRequest) error {
 	if ctx.Err() != nil {
 		return errBackendStopped
+	}
+	if !s.cfg.Timezone.GateEnabled() || !s.eng.Config().Timezone.GateEnabled() {
+		return nil
 	}
 	deadline, cancel := context.WithCancel(r.ctx)
 	stop := context.AfterFunc(ctx, cancel)
