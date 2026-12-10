@@ -42,15 +42,18 @@ func listen(ctx context.Context, notify func(Event), registered func()) error {
 		case <-done:
 		}
 	}()
-	code := C.netgate_power_listen(C.uintptr_t(handle), loop)
+	code := C.netgate_power_listen(powerHandle(handle), loop)
 	close(done)
 	<-stopped
 	return fmt.Errorf("IOPMConnection stopped (0x%08x)", uint32(code))
 }
 
+// An alias lets ordinary Go tests call the cgo entry points.
+type powerHandle = C.uintptr_t
+
 //export netgatePowerChanged
 func netgatePowerChanged(handle C.uintptr_t, capabilities C.uint32_t) {
-	cgo.Handle(handle).Value().(func(uint32))(uint32(capabilities))
+	cgo.Handle(handle).Value().(listenerCallbacks).changed(uint32(capabilities))
 }
 
 //export netgatePowerRegistered
