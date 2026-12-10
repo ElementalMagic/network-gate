@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,21 @@ func TestTimezoneGateChecksProbeProviderCoverage(t *testing.T) {
 			gate: true,
 		},
 		{
+			name:      "CIDRs cover every default provider",
+			rules:     []Rule{{Match: []string{"0.0.0.0/0", "::/0"}}},
+			gate:      true,
+			wantError: true,
+		},
+		{
+			name: "allow before catch-all CIDRs",
+			rules: []Rule{
+				{Action: ActionAllow, Match: []string{"cloudflare.com"}},
+				{Match: []string{"0.0.0.0/0", "::/0"}},
+			},
+			gate:    true,
+			wantLog: true,
+		},
+		{
 			name:      "gate off",
 			providers: []string{"https://ip.example.test"},
 			rules:     []Rule{{Match: []string{"example.test"}}},
@@ -69,6 +86,27 @@ func TestTimezoneGateChecksProbeProviderCoverage(t *testing.T) {
 			}
 			if got := strings.Contains(log.String(), "egress.providers"); got != tc.wantLog {
 				t.Fatalf("warnings = %q, want coverage warning = %t", log.String(), tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestProbeProviderCIDRsUseFirstMatchingRule(t *testing.T) {
+	cfg := Config{ExpectedCountries: []string{"DE"}, Rules: []Rule{
+		{Action: ActionAllow, Match: []string{"192.0.2.0/25"}},
+		{Action: ActionCheck, Match: []string{"192.0.2.0/24", "2001:db8::/32"}},
+		{Action: ActionAllow, Match: []string{"2001:db8::1"}},
+	}}
+	if err := cfg.Finalize("netgate.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]bool{"192.0.2.42": false, "192.0.2.200": true, "2001:db8::1": true} {
+		t.Run(addr, func(t *testing.T) {
+			lookup := func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(addr)}, nil
+			}
+			if some, all := cfg.probeCoverage(context.Background(), "ip.example.test", lookup); some != want || all != want {
+				t.Fatalf("coverage: some = %v, all = %v, want %v", some, all, want)
 			}
 		})
 	}

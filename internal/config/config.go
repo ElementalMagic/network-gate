@@ -4,11 +4,13 @@ package config
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -434,8 +436,12 @@ func (c *Config) validateProbeProviders() error {
 	if runtime.GOOS != "darwin" || !c.Firewall.Enabled || !c.Timezone.GateEnabled() {
 		return nil
 	}
+	// Share a timeout across lookups so reloading config is bounded even when
+	// DNS is unavailable. Catch-all rules can be checked without DNS.
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
 	var covered []string
-	var endpoints int
+	var blocked, endpoints int
 	for _, raw := range egress.ProbeProviders(c.Egress.Providers) {
 		u, err := url.Parse(raw)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -443,24 +449,93 @@ func (c *Config) validateProbeProviders() error {
 		}
 		endpoints++
 		host := u.Hostname()
-		// pf assigns a domain or literal IP to the first matching address rule.
-		for _, rule := range c.Rules {
-			if len(rule.Apps) == 0 && rule.Matcher.MatchHost(host) {
-				if rule.Action == ActionCheck {
-					covered = append(covered, host)
-				}
-				break
-			}
+		some, all := c.probeCoverage(ctx, host, net.DefaultResolver.LookupNetIP)
+		if some {
+			covered = append(covered, host)
+		}
+		if all {
+			blocked++
 		}
 	}
 	if len(covered) == 0 {
 		return nil
 	}
-	if len(covered) == endpoints {
+	if blocked == endpoints {
 		return fmt.Errorf("egress.providers: all IP probe endpoints match check rules and would be blocked by the timezone gate (%s)", strings.Join(covered, ", "))
 	}
 	slog.Warn("egress.providers: IP probe endpoints match check rules and may be blocked by the timezone gate", "hosts", covered)
 	return nil
+}
+
+func (c *Config) probeCoverage(ctx context.Context, host string, lookup func(context.Context, string, string) ([]netip.Addr, error)) (some, all bool) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		blocked := c.probeIPCovered(host, ip)
+		return blocked, blocked
+	}
+	// Track which actions can win in each family until a hostname match or
+	// a /0 prefix ends the search. Narrower prefixes may require DNS.
+	const (
+		check = 1 << iota
+		other
+	)
+	var possible uint8
+	for _, v4 := range []bool{true, false} {
+		var complete bool
+		for _, rule := range c.Rules {
+			if len(rule.Apps) > 0 {
+				continue
+			}
+			action := uint8(other)
+			if rule.Action == ActionCheck {
+				action = check
+			}
+			if rule.Matcher.MatchHost(host) {
+				possible |= action
+				complete = true
+				break
+			}
+			for _, prefix := range rule.Matcher.Prefixes() {
+				if prefix.Addr().Is4() == v4 {
+					possible |= action
+					complete = complete || prefix.Bits() == 0
+				}
+			}
+			if complete {
+				break
+			}
+		}
+		if !complete {
+			possible |= other
+		}
+	}
+	switch possible {
+	case check:
+		return true, true
+	case other:
+		return false, false
+	}
+
+	ips, err := lookup(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		// Still report a matching hostname when DNS cannot refine the analysis.
+		return c.probeIPCovered(host, netip.Addr{}), false
+	}
+	all = true
+	for _, ip := range ips {
+		blocked := c.probeIPCovered(host, ip)
+		some = some || blocked
+		all = all && blocked
+	}
+	return some, all
+}
+
+func (c *Config) probeIPCovered(host string, ip netip.Addr) bool {
+	for _, rule := range c.Rules {
+		if len(rule.Apps) == 0 && (rule.Matcher.MatchHost(host) || rule.Matcher.MatchIP(ip)) {
+			return rule.Action == ActionCheck
+		}
+	}
+	return false
 }
 
 // Resolve makes p absolute relative to the config file's directory.
