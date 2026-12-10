@@ -28,8 +28,9 @@ type zoneController struct {
 	path        string
 	read        func() (clockState, error)
 	set         func(clockState) error
+	config      config.TimezoneConfig
 	candidate   string
-	stable      bool
+	stable      string
 	lastMessage string
 }
 
@@ -91,16 +92,11 @@ func (c *zoneController) restore() (bool, error) {
 	return true, os.Remove(c.path)
 }
 
-// A second consecutive observation filters transient IP/route changes. A persistent
-// unknown or a nonmatching IP restores home, never selects a timezone by geolocation.
+// Two consecutive successful observations confirm a change of exit.
 func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, error) {
-	target := ""
-	actual, e1 := netip.ParseAddr(ip)
-	exits, e2 := cfg.ExitAddresses()
-	if e1 == nil && e2 == nil && slices.Contains(exits, actual.Unmap()) {
-		target = cfg.Zone
+	if c.config != cfg {
+		c.config, c.candidate, c.stable = cfg, "", ""
 	}
-	key := cfg.Mode + "|" + target
 	// Leaving apply mode is explicit; don't wait for two probes to restore.
 	if cfg.Mode != "apply" {
 		restored, err := c.restore()
@@ -111,46 +107,37 @@ func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, err
 			c.lastMessage = ""
 		}
 		if cfg.Mode != "preview" {
-			c.candidate = ""
-			c.stable = false
 			if restored {
 				return "исходный пояс восстановлен", nil
 			}
 			return "", nil
 		}
 	}
-	if c.candidate != key {
-		c.candidate = key
-		c.stable = false
-		return "", nil
+	actual, err := netip.ParseAddr(ip)
+	if err != nil {
+		c.candidate = ""
+		return c.reassert(cfg)
 	}
-	if c.stable {
-		// A stable route doesn't guarantee a stable clock: timed can replace
-		// /etc/localtime even while the automatic-zone preference is false.
-		if cfg.Mode == "apply" && target != "" {
-			current, err := c.read()
-			if err != nil {
-				return "", err
-			}
-			want := clockState{Zone: target, Auto: false}
-			if current != want {
-				// Keep the original journal intact, also on failure: the next
-				// observation can retry or restore home after disconnect.
-				if err := c.set(want); err != nil {
-					return "", err
-				}
-				return "повторно установлен пояс " + target, nil
-			}
-		}
-		return "", nil
+	outcome := "mismatch"
+	exits, _ := cfg.ExitAddresses() // validated by config
+	if slices.Contains(exits, actual.Unmap()) {
+		outcome = "match"
+	}
+	if outcome == c.stable {
+		c.candidate = ""
+		return c.reassert(cfg)
+	}
+	if c.candidate != outcome {
+		c.candidate = outcome
+		return c.reassert(cfg)
 	}
 	msg := ""
 	if cfg.Mode == "preview" {
 		msg = "проба: вернул бы исходный часовой пояс"
-		if target != "" {
-			msg = "проба: выбрал бы " + target
+		if outcome == "match" {
+			msg = "проба: выбрал бы " + cfg.Zone
 		}
-	} else if target == "" {
+	} else if outcome == "mismatch" {
 		ok, err := c.restore()
 		if err != nil {
 			return "", err
@@ -172,15 +159,35 @@ func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, err
 				return "", err
 			}
 		}
-		if err := c.set(clockState{target, false}); err != nil {
+		if err := c.set(clockState{cfg.Zone, false}); err != nil {
 			_, rollbackErr := c.restore()
 			return "", errors.Join(err, rollbackErr)
 		}
-		msg = "установлен пояс " + target
+		msg = "установлен пояс " + cfg.Zone
 	}
-	c.stable = true
+	c.stable = outcome
 	return msg, nil
 }
+
+// macOS can replace /etc/localtime even while automatic timezone is off.
+func (c *zoneController) reassert(cfg config.TimezoneConfig) (string, error) {
+	if cfg.Mode != "apply" || c.stable != "match" {
+		return "", nil
+	}
+	current, err := c.read()
+	if err != nil {
+		return "", err
+	}
+	want := clockState{Zone: cfg.Zone}
+	if current == want {
+		return "", nil
+	}
+	if err := c.set(want); err != nil {
+		return "", err
+	}
+	return "повторно установлен пояс " + cfg.Zone, nil
+}
+
 func zoneCmd(path string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()

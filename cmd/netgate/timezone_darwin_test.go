@@ -33,10 +33,21 @@ func TestTimezoneRepairsDriftWhileVPNStaysConnected(t *testing.T) {
 	if current != want || writes != 2 {
 		t.Fatalf("unrepaired drift or redundant writes: %d writes, state %+v", writes, current)
 	}
+	current = clockState{home.Zone, false}
 	step("")
 	step("")
+	if current != want || writes != 3 {
+		t.Fatalf("unknown probes did not preserve and repair the configured zone: %+v, %d writes", current, writes)
+	}
+	step("198.51.100.1")
+	step("")
+	step("198.51.100.1")
+	if current != want {
+		t.Fatal("unknown probe did not break the mismatch streak", current)
+	}
+	step("198.51.100.2")
 	if current != home {
-		t.Fatalf("lost original settings: %+v", current)
+		t.Fatalf("two successful mismatches did not restore original settings: %+v", current)
 	}
 }
 
@@ -105,6 +116,11 @@ func TestTimezoneLifecycle(t *testing.T) {
 		t.Fatal("transient error reset clock")
 	}
 	step("")
+	if current.Zone != cfg.Zone {
+		t.Fatal("unknown exit after restart restored the original zone", current)
+	}
+	step("198.51.100.1")
+	step("198.51.100.1")
 	if current != home {
 		t.Fatal("recovery after restart", current)
 	}
