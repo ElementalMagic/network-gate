@@ -12,31 +12,38 @@ import (
 )
 
 func (a *app) watchRouteChanges(ctx context.Context) {
-	err := watchIPv4Route(ctx, defaultRouteProbes[0], func() {
-		cfg := a.engine.Config().Timezone
-		if cfg.Mode != "apply" && cfg.Mode != "preview" {
-			return
-		}
-		a.zoneGate.invalidatePath()
-		a.prober.Invalidate()
-		if cfg.GateEnabled() {
-			a.checks.Revoke()
-			a.refreshFirewallRoute(ctx)
-		}
-		select {
-		case a.defaultRouteChanged <- struct{}{}:
-		default:
-		}
-	})
+	err := watchRoutes(ctx, func(changes routeChanges) { a.onRouteChanges(ctx, changes) })
 	if err != nil && ctx.Err() == nil {
 		a.log.Warn("timezone: cannot watch route notifications; using route snapshots", "err", err)
 	}
 }
 
+func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
+	cfg := a.engine.Config().Timezone
+	ipv4Changed := changes&routeIPv4 != 0 && (cfg.Mode == "apply" || cfg.Mode == "preview")
+	if !ipv4Changed && !cfg.GateEnabled() {
+		return
+	}
+	if ipv4Changed {
+		a.zoneGate.invalidatePath()
+	}
+	a.prober.Invalidate()
+	if cfg.GateEnabled() {
+		a.checks.Revoke()
+		a.refreshFirewallRoute(ctx)
+	}
+	if ipv4Changed {
+		select {
+		case a.defaultRouteChanged <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // Use routing notifications to catch a route that changes and changes back
 // between lookups, including a next-hop change with the same interface.
-func watchIPv4Route(ctx context.Context, dst netip.Addr, changed func()) error {
-	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_INET)
+func watchRoutes(ctx context.Context, changed func(routeChanges)) error {
+	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 	if err != nil {
 		return err
 	}
@@ -63,40 +70,66 @@ func watchIPv4Route(ctx context.Context, dst netip.Addr, changed func()) error {
 		if err != nil {
 			continue
 		}
+		var changes routeChanges
 		for _, message := range messages {
-			if rt, ok := message.(*route.RouteMessage); ok && affectsIPv4Route(rt, dst) {
-				changed()
-				break
+			if rt, ok := message.(*route.RouteMessage); ok {
+				changes |= defaultRouteChange(rt)
 			}
+		}
+		if changes != 0 {
+			changed(changes)
 		}
 	}
 	return nil
 }
 
-func affectsIPv4Route(rt *route.RouteMessage, dst netip.Addr) bool {
+type routeChanges uint8
+
+const (
+	routeIPv4 routeChanges = 1 << iota
+	routeIPv6
+)
+
+func defaultRouteChange(rt *route.RouteMessage) routeChanges {
 	switch rt.Type {
 	case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE:
 	default:
-		return false
+		return 0
 	}
 	if rt.Err != nil || rt.Flags&unix.RTF_WASCLONED != 0 || len(rt.Addrs) <= unix.RTAX_DST {
-		return false
+		return 0
 	}
-	addr, ok := rt.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
-	if !ok {
-		return false
-	}
-	network := netip.AddrFrom4(addr.IP)
+	var mask route.Addr
 	if len(rt.Addrs) > unix.RTAX_NETMASK {
-		if mask, ok := rt.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr); ok {
-			ip := dst.As4()
-			for i, m := range mask.IP {
-				if ip[i]&m != addr.IP[i]&m {
-					return false
+		mask = rt.Addrs[unix.RTAX_NETMASK]
+	}
+	switch addr := rt.Addrs[unix.RTAX_DST].(type) {
+	case *route.Inet4Addr:
+		if m, ok := mask.(*route.Inet4Addr); ok {
+			if m.IP == [4]byte{} || m.IP == [4]byte{128} {
+				return routeIPv4
+			}
+			// Keep watching more specific routes to the IPv4 probe.
+			ip := defaultRouteProbes[0].As4()
+			for i, bits := range m.IP {
+				if ip[i]&bits != addr.IP[i]&bits {
+					return 0
 				}
 			}
-			return true
+			return routeIPv4
+		}
+		ip := netip.AddrFrom4(addr.IP)
+		if ip == defaultRouteProbes[0] || (ip.IsUnspecified() && rt.Flags&unix.RTF_HOST == 0) {
+			return routeIPv4
+		}
+	case *route.Inet6Addr:
+		if m, ok := mask.(*route.Inet6Addr); ok {
+			if m.IP == [16]byte{} || m.IP == [16]byte{128} {
+				return routeIPv6
+			}
+		} else if addr.IP == [16]byte{} && rt.Flags&unix.RTF_HOST == 0 {
+			return routeIPv6
 		}
 	}
-	return network.IsUnspecified() || network == dst
+	return 0
 }
