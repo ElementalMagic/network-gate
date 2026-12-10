@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -48,6 +49,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		return err
 	}
 	defer a.events.Close()
+	a.setupZoneGate()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -79,6 +81,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 	}
 
 	a.powerChanged = make(chan struct{}, 1)
+	a.routeConfigChanged = make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	for _, b := range backends {
 		wg.Add(1)
@@ -96,9 +99,14 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		a.prober.SetPrefer(proberPrefer(a.engine.Config()))
 		reloadFirewall()
 		warmer.Kick()
+		select {
+		case a.routeConfigChanged <- struct{}{}:
+		default:
+		}
 	})
 	a.engine.OnPauseChange(reloadFirewall)
 	wg.Go(func() { a.watchSource(ctx) })
+	wg.Go(func() { a.watchSystemZone(ctx) })
 	wg.Go(func() { a.watchDefaultRoute(ctx) })
 	wg.Go(func() { power.Run(ctx, a.log, func(event power.Event) { a.onPower(ctx, event) }) })
 
@@ -292,13 +300,53 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 	var cancelProbe context.CancelFunc = func() {}
 	defer func() { cancelProbe() }()
 	var probingPower *power.Event
+	var probeConfig config.TimezoneConfig
 	var recovering bool
+	var lastGateReason string
+	gateActive := false
+	updateGate := func(cfg config.TimezoneConfig) string {
+		reason := a.engine.TimezoneGateReason(cfg)
+		active := a.zoneGate != nil && cfg.GateEnabled()
+		if reason != lastGateReason || active != gateActive {
+			if a.zoneGateChanged != nil {
+				a.zoneGateChanged()
+			}
+			if active {
+				if reason == "" {
+					a.log.Info("timezone gate: VPN exit and system zone confirmed", "zone", cfg.Zone)
+				} else {
+					a.log.Info("timezone gate: "+reason, "zone", cfg.Zone)
+				}
+			}
+			lastGateReason, gateActive = reason, active
+		}
+		return reason
+	}
+	updateGate(a.engine.Config().Timezone)
 	var lastVis string
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.systemZoneChanged:
+			cfg := a.engine.Config().Timezone
+			if updateGate(cfg) == waitingForZone {
+				z.repair(a, cfg)
+				updateGate(cfg)
+			}
+		case <-a.routeConfigChanged:
+			cfg := a.engine.Config().Timezone
+			if probeConfig == cfg {
+				continue
+			}
+			updateGate(cfg)
+			cancelProbe()
+			done = nil
+			z.observe(a, cfg, "")
+			timer.Reset(0)
 		case <-a.powerChanged:
+			cfg := a.engine.Config().Timezone
+			updateGate(cfg)
 			cancelProbe()
 			done = nil
 			event := a.powerState.Load()
@@ -307,17 +355,17 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 				continue
 			}
 			recovering = true
-			z.observe(a, a.engine.Config().Timezone, "")
+			z.observe(a, cfg, "")
 			timer.Reset(0)
 		case <-timer.C:
 			probingPower = a.powerState.Load()
 			if probingPower != nil && *probingPower == power.Sleep {
 				continue
 			}
-			cfg := a.engine.Config().Timezone
+			probeConfig = a.engine.Config().Timezone
 			probeCtx, cancel := context.WithCancel(ctx)
 			cancelProbe = cancel
-			if recovering || cfg.Mode == "apply" || cfg.Mode == "preview" {
+			if recovering || probeConfig.Mode == "apply" || probeConfig.Mode == "preview" {
 				probeCtx = egress.WithFreshProbes(probeCtx)
 			}
 			out := make(chan result, 1)
@@ -332,12 +380,27 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 			if ctx.Err() != nil || probingPower != a.powerState.Load() {
 				continue
 			}
-			ip := ""
-			vis, err := r.info, r.err
-			if err == nil && vis.PublicIP.IsValid() {
-				ip = vis.PublicIP.String()
+			cfg := a.engine.Config().Timezone
+			if cfg != probeConfig {
+				updateGate(cfg)
+				timer.Reset(0)
+				continue
 			}
-			z.observe(a, a.engine.Config().Timezone, ip)
+			ip := netip.Addr{}
+			vis, err := r.info, r.err
+			if err == nil {
+				ip = vis.PublicIP
+			}
+			if a.zoneGate != nil {
+				a.zoneGate.observe(cfg, probingPower, ip)
+				updateGate(cfg)
+			}
+			observation := ""
+			if ip.IsValid() {
+				observation = ip.String()
+			}
+			z.observe(a, cfg, observation)
+			reason := updateGate(cfg)
 			if err != nil {
 				if lastVis != "error" {
 					a.log.Warn("visible country via default route unknown", "err", err)
@@ -348,7 +411,7 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 				lastVis = k
 			}
 			delay := routeProbeInterval
-			if recovering && ip == "" {
+			if (recovering && (!ip.IsValid() || reason != "")) || reason == waitingForZone {
 				delay = 3 * time.Second
 			} else {
 				recovering = false

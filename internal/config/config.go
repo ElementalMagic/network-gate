@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +65,7 @@ type TimezoneConfig struct {
 	Mode   string `yaml:"mode" json:"mode"`
 	ExitIP string `yaml:"exit_ip" json:"exit_ip"`
 	Zone   string `yaml:"zone" json:"zone"`
+	Gate   bool   `yaml:"gate,omitempty" json:"gate"`
 }
 
 // ExitAddresses accepts both the original single IP and a comma-separated list.
@@ -78,6 +80,14 @@ func (t TimezoneConfig) ExitAddresses() ([]netip.Addr, error) {
 		result = append(result, ip.Unmap())
 	}
 	return result, nil
+}
+
+// GateEnabled applies only when netgate is managing the system timezone.
+func (t TimezoneConfig) GateEnabled() bool { return t.Mode == "apply" && t.Gate }
+
+func (t TimezoneConfig) MatchesExit(ip netip.Addr) bool {
+	exits, err := t.ExitAddresses()
+	return err == nil && slices.Contains(exits, ip.Unmap())
 }
 
 func (t TimezoneConfig) validate() error {

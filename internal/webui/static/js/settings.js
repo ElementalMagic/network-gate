@@ -81,7 +81,7 @@ function render() {
   });
 
   const set = (fn) => (v) => { fn(v); touch('settings'); };
-  const tz = d.timezone || (d.timezone = { mode: '', exit_ip: '', zone: '' });
+  const tz = d.timezone || (d.timezone = { mode: '', exit_ip: '', zone: '', gate: false });
   const tzText = (key, example) => h('input', {type: 'text', value: tz[key] || '', placeholder: example,
     'aria-labelledby': `timezone.${key}-label`, oninput: e => { tz[key] = e.target.value.trim(); touch('settings'); }});
 
@@ -126,7 +126,10 @@ function render() {
           ['apply', 'Переключать', 'Меняет пояс всего Mac. Две успешные проверки подряд с IP вне списка возвращают прежние настройки. При недоступной сети пояс сохраняется.'],
         ], set(v => { tz.mode = v; }), 'timezone.mode-label')),
         field('timezone.exit_ip', 'Внешние IP VPN', tzText('exit_ip','192.0.2.1, 192.0.2.2'), 'Укажите один IP или несколько через запятую. Выбранный пояс применяется при совпадении с любым из них на основном маршруте.'),
-        field('timezone.zone', 'Часовой пояс', tzText('zone','Europe/Berlin'), 'Имя зоны в формате Регион/Город.')),
+        field('timezone.zone', 'Часовой пояс', tzText('zone','Europe/Berlin'), 'Имя зоны в формате Регион/Город.'),
+        field('timezone.gate', 'Защита трафика', toggle('set-timezone-gate', tz.gate, 'Ждать VPN и часовой пояс',
+          'В режиме «Переключать» правила «Проверять страну» пропускают трафик только через указанные IP VPN и после подтверждения часового пояса macOS.',
+          set(v => { tz.gate = v; })))),
 
       h('section', { class: 'settings-group' },
         h('h2', null, 'Журнал'),

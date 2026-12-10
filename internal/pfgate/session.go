@@ -101,6 +101,7 @@ type session struct {
 	cands         map[ifaceKey]string
 	verdicts      map[vkey]verdict
 	ruleset       string
+	gateReason    string
 	loaded        bool
 	rulesStale    bool                // the last ruleset load failed
 	tables        map[string][]string // table contents as last applied
@@ -186,6 +187,8 @@ func (s *session) run(parent context.Context) error {
 			return nil
 		case update := <-s.b.power:
 			update.done <- s.onPower(ctx, update.asleep)
+		case <-s.b.zone:
+			s.logErr(s.apply(ctx, false))
 		case <-s.b.reload:
 			s.onConfig(ctx)
 		case <-watch.C:
@@ -343,7 +346,7 @@ func (s *session) scanInterfaces() bool {
 // lose their verdicts at once (fail closed); everything is re-probed once
 // the network has settled and the egress cache has noticed the change.
 func (s *session) onWatch(ctx context.Context) {
-	if s.rulesStale { // retry a failed load soon: the old ruleset may be too permissive
+	if s.rulesStale || s.eng.TimezoneGateReason(s.cfg.Timezone) != s.gateReason {
 		s.logErr(s.apply(ctx, false))
 	}
 	if s.sink.overflow.Swap(false) {
@@ -512,7 +515,7 @@ func (s *session) onVerdicts(ctx context.Context, r verdictResult) {
 }
 
 func (s *session) needsWakeRetry() bool {
-	allowed := s.allowed()
+	allowed := s.allowed("")
 	for i, sp := range s.specs {
 		if sp.Action == config.ActionCheck && len(allowed[i][0]) == 0 && len(allowed[i][1]) == 0 {
 			return true
@@ -538,15 +541,21 @@ func (s *session) pruneVerdicts() {
 }
 
 // allowed lists, per spec, the interfaces its traffic may use for IPv4 and IPv6.
-func (s *session) allowed() [][2][]string {
+func (s *session) allowed(gateReason string) [][2][]string {
+	out := make([][2][]string, len(s.specs))
+	if gateReason != "" {
+		return out
+	}
 	idx := map[string]int{}
 	for i, sp := range s.specs {
 		idx[sp.id] = i
 	}
-	out := make([][2][]string, len(s.specs))
 	for k, v := range s.verdicts {
 		i, ok := idx[k.Rule]
 		if !ok || !v.Allow || s.specs[i].Action != config.ActionCheck {
+			continue
+		}
+		if s.eng.TimezoneExitReason(s.cfg.Timezone, v.Info, k.Iface.Family) != "" {
 			continue
 		}
 		f := 0
@@ -577,7 +586,8 @@ func (s *session) infos() map[ifaceKey]*egress.Info {
 // replaced: pf keeps the contents of "persist" tables across ruleset loads,
 // but a table must never be left empty by surprise.
 func (s *session) apply(ctx context.Context, forceTables bool) error {
-	allowed := s.allowed()
+	s.gateReason = s.eng.TimezoneGateReason(s.cfg.Timezone)
+	allowed := s.allowed(s.gateReason)
 	text, refs := renderRuleset(s.specs, allowed, s.redirectRules())
 	if s.eng.PauseState().Paused {
 		text = "# netgate: protection paused, nothing is filtered\n"
@@ -592,7 +602,18 @@ func (s *session) apply(ctx context.Context, forceTables bool) error {
 		}
 		s.ruleset, s.loaded, s.rulesStale = text, true, false
 	}
-	s.view.Store(&view{specs: s.specs, refs: refs, verdicts: maps.Clone(s.verdicts), infos: s.infos()})
+	reportedVerdicts := maps.Clone(s.verdicts)
+	for k, v := range reportedVerdicts {
+		reason := s.gateReason
+		if reason == "" && v.Allow {
+			reason = s.eng.TimezoneExitReason(s.cfg.Timezone, v.Info, k.Iface.Family)
+		}
+		if reason != "" {
+			v.Allow, v.Reason = false, reason
+			reportedVerdicts[k] = v
+		}
+	}
+	s.view.Store(&view{specs: s.specs, refs: refs, verdicts: reportedVerdicts, infos: s.infos(), gateReason: s.gateReason})
 	var err error
 	if changed || forceTables {
 		err = s.syncTables(ctx, true)
@@ -834,7 +855,7 @@ func (s *session) logErr(err error) {
 }
 
 func (s *session) updateStatus() {
-	allowed := s.allowed()
+	allowed := s.allowed(s.gateReason)
 	infos := s.infos()
 	rules := make([]ruleStatus, len(s.specs))
 	for i, sp := range s.specs {

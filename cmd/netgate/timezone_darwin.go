@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -94,8 +93,10 @@ func (c *zoneController) restore() (bool, error) {
 
 // Two consecutive successful observations confirm a change of exit.
 func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, error) {
-	if c.config != cfg {
-		c.config, c.candidate, c.stable = cfg, "", ""
+	clockConfig := cfg
+	clockConfig.Gate = false
+	if c.config != clockConfig {
+		c.config, c.candidate, c.stable = clockConfig, "", ""
 	}
 	// Leaving apply mode is explicit; don't wait for two probes to restore.
 	if cfg.Mode != "apply" {
@@ -119,8 +120,7 @@ func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, err
 		return c.reassert(cfg)
 	}
 	outcome := "mismatch"
-	exits, _ := cfg.ExitAddresses() // validated by config
-	if slices.Contains(exits, actual.Unmap()) {
+	if cfg.MatchesExit(actual) {
 		outcome = "match"
 	}
 	if outcome == c.stable {
@@ -197,15 +197,26 @@ func zoneCmd(path string, args ...string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+func readSystemZone() (string, error) {
+	link, err := os.Readlink("/etc/localtime")
+	if err != nil {
+		return "", err
+	}
+	_, zone, ok := strings.Cut(link, "/zoneinfo/")
+	if !ok {
+		return "", fmt.Errorf("unknown /etc/localtime: %q", link)
+	}
+	return zone, nil
+}
+
 func readClock() (clockState, error) {
 	var s clockState
-	link, err := os.Readlink("/etc/localtime")
+	zone, err := readSystemZone()
 	if err != nil {
 		return s, err
 	}
-	_, zone, ok := strings.Cut(link, "/zoneinfo/")
-	if !ok || !zoneNameOK(zone) {
-		return s, fmt.Errorf("unknown /etc/localtime: %q", link)
+	if !zoneNameOK(zone) {
+		return s, fmt.Errorf("invalid timezone: %q", zone)
 	}
 	s.Zone = zone
 	value, err := zoneCmd("/usr/bin/defaults", "read", autoDomain, "Active")
@@ -275,6 +286,18 @@ func (c *zoneController) observe(a *app, cfg config.TimezoneConfig, ip string) {
 		return
 	}
 	msg, err := c.step(cfg, ip)
+	c.report(a, msg, err)
+}
+
+func (c *zoneController) repair(a *app, cfg config.TimezoneConfig) {
+	cfg.Gate = false
+	if cfg == c.config {
+		msg, err := c.reassert(cfg)
+		c.report(a, msg, err)
+	}
+}
+
+func (c *zoneController) report(a *app, msg string, err error) {
 	if err != nil {
 		if err.Error() != c.lastMessage {
 			a.log.Warn("timezone", "err", err)

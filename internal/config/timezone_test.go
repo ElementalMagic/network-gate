@@ -19,6 +19,10 @@ func TestTimezoneOptIn(t *testing.T) {
 		{"timezone: {mode: apply, exit_ip: invalid, zone: Europe/Berlin}", false},
 		{"timezone: {mode: apply, exit_ip: 192.0.2.1, zone: ../Berlin}", false},
 		{"timezone: {mode: apply, exit_ip: 192.0.2.1, zone: Local}", false},
+		{"timezone: {mode: apply, exit_ip: 192.0.2.1, zone: Europe/Berlin, gate: true}", true},
+		{"timezone: {mode: apply, exit_ip: invalid, zone: Europe/Berlin, gate: true}", false},
+		{"timezone: {mode: apply, exit_ip: 192.0.2.1, zone: Europe/Berlin, gate: maybe}", false},
+		{"timezone: {mode: off, gate: true}", true},
 		{"timezone: {mode: bogus}", false}, {"{}", true}} {
 		if err := os.WriteFile(p, []byte(tc.text), 0600); err != nil {
 			t.Fatal(err)

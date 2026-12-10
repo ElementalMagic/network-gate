@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"netgate/internal/config"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestTimezoneRepairsDriftWhileVPNStaysConnected(t *testing.T) {
@@ -138,5 +140,49 @@ func TestTimezoneLifecycle(t *testing.T) {
 	step("")
 	if current != home {
 		t.Fatal("failed restore lost journal")
+	}
+}
+
+func TestWatchZoneDirSeesLocaltimeReplacement(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	done := make(chan error, 1)
+	changes := make(chan struct{}, 1)
+	go func() {
+		done <- watchZoneDir(ctx, dir, func() {
+			select {
+			case changes <- struct{}{}:
+			default:
+			}
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	temp, final := filepath.Join(dir, "new-localtime"), filepath.Join(dir, "localtime")
+	if err := os.Symlink("/zoneinfo/Europe/Berlin", final); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	// Keep replacing a temporary symlink in case the first change predated
+	// registration of the watch.
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("no notification when replacing localtime")
+		case <-changes:
+			return
+		case <-ticker.C:
+			if err := os.Symlink("/zoneinfo/Europe/Berlin", temp); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(temp, final); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

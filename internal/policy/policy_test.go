@@ -232,3 +232,30 @@ func TestPause(t *testing.T) {
 		t.Fatal("resume failed")
 	}
 }
+
+func TestProxyTimezoneGateChecksTheTrafficPath(t *testing.T) {
+	e, _ := newEngine(t, testConfig+`
+timezone: {mode: apply, gate: true, exit_ip: 192.0.2.1, zone: Europe/Berlin}
+`)
+	p := e.prober.(*fakeProber)
+	p.vpn.PublicIP, p.vpn.Family = netip.MustParseAddr("192.0.2.1"), 4
+	p.isp.PublicIP, p.isp.Family, p.isp.Country = netip.MustParseAddr("198.51.100.1"), 6, "NL"
+	reason := "waiting for timezone"
+	e.TimezoneGate = func(config.TimezoneConfig) string { return reason }
+	if d := decide(e, "chatgpt.com"); d.Allow || d.Reason != reason {
+		t.Fatalf("closed gate: %+v", d)
+	}
+	if d := decide(e, "example.org"); !d.Allow {
+		t.Fatalf("gate applied to an allow rule: %+v", d)
+	}
+
+	reason = ""
+	d := decide(e, "chatgpt.com")
+	if !d.Allow || len(d.Targets) != 1 || !d.Targets[0].Is4() {
+		t.Fatalf("only the configured exit should pass: %+v", d)
+	}
+	p.vpn.PublicIP = netip.MustParseAddr("192.0.2.2")
+	if d := decide(e, "chatgpt.com"); d.Allow || !strings.Contains(d.Reason, "verified exit IP") {
+		t.Fatalf("unlisted same-country exit: %+v", d)
+	}
+}

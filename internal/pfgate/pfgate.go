@@ -54,6 +54,7 @@ type Backend struct {
 	anchor  string
 	reload  chan struct{}
 	power   chan powerUpdate
+	zone    chan struct{}
 	running atomic.Bool
 
 	subscribe sync.Once
@@ -75,7 +76,7 @@ func New(o Options) *Backend {
 	if anchor == "" {
 		anchor = defaultAnchor
 	}
-	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1), power: make(chan powerUpdate, 1)}
+	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1), power: make(chan powerUpdate, 1), zone: make(chan struct{}, 1)}
 }
 
 func (b *Backend) Name() string { return "pf" }
@@ -84,6 +85,14 @@ func (b *Backend) Name() string { return "pf" }
 func (b *Backend) Reload() {
 	select {
 	case b.reload <- struct{}{}:
+	default:
+	}
+}
+
+// TimezoneGateChanged requests an immediate rewrite using current gate state.
+func (b *Backend) TimezoneGateChanged() {
+	select {
+	case b.zone <- struct{}{}:
 	default:
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,7 +425,7 @@ func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
 	b := New(Options{Engine: eng, Logger: discard})
 	nw := &fakeNet{}
 	nw.set(netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint,
-		Addrs: []netip.Addr{netip.MustParseAddr("198.18.0.1")}})
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
 	pf := &fakePF{tables: map[string][]string{}}
 	s := newSession(b, hooks{pf: pf, interfaces: nw.list, settle: 10 * time.Millisecond, resolver: fakeResolver{}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -449,11 +450,27 @@ func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
 		t.Fatal("the old verdict survived wake")
 	}
 
-	prober.set("utun16", "NL")
-	time.Sleep(30 * time.Millisecond) // let a retry finish on the wrong exit
-	if !blocked() || allowed() {
-		t.Fatal("the wrong exit reopened the check rule")
+	waitForVerdict := func(reason string) {
+		t.Helper()
+		waitFor(t, reason, func() bool {
+			v := s.view.Load()
+			if v == nil {
+				return false
+			}
+			for k, verdict := range v.verdicts {
+				if k.Iface.Name == "utun16" && strings.Contains(verdict.Reason, reason) {
+					return true
+				}
+			}
+			return false
+		})
+		if !blocked() || allowed() {
+			t.Fatalf("check rule reopened with verdict %q", reason)
+		}
 	}
+	waitForVerdict("visible country unknown")
+	prober.set("utun16", "NL")
+	waitForVerdict("visible country NL")
 	prober.set("utun16", "DE")
 	waitFor(t, "re-verified tunnel with unchanged interface", allowed)
 
@@ -464,5 +481,72 @@ func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
 	}
 	if !blocked() {
 		t.Fatal("wake without sleep notification retained an old verdict")
+	}
+}
+
+func TestSessionTimezoneGateUpdatesRules(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var ready atomic.Bool
+	eng.TimezoneGate = func(config.TimezoneConfig) string {
+		if ready.Load() {
+			return ""
+		}
+		return "waiting for timezone"
+	}
+	b := New(Options{Engine: eng, Logger: discard})
+	nw := &fakeNet{}
+	nw.set(netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{pf: pf, interfaces: nw.list, resolver: fakeResolver{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	blocked := func() bool { return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n") }
+
+	waitFor(t, "verified interface with a closed timezone gate", func() bool {
+		for _, iface := range b.Status().Detail["interfaces"].([]ifaceStatus) {
+			if iface.Name == "utun16" && iface.Country == "DE" {
+				return true
+			}
+		}
+		return false
+	})
+	if !blocked() || allowed() {
+		t.Fatal("country verification bypassed the closed gate")
+	}
+	ready.Store(true)
+	b.TimezoneGateChanged()
+	waitFor(t, "open timezone gate", allowed)
+	ready.Store(false)
+	b.TimezoneGateChanged()
+	waitFor(t, "closed timezone gate after zone drift", blocked)
+
+	// A German egress that is not one of the configured exits stays blocked.
+	other := *cfg
+	other.Timezone.ExitIP = "192.0.2.201"
+	ready.Store(true)
+	eng.Update(&other)
+	b.Reload()
+	waitFor(t, "new exit settings applied", func() bool {
+		v := s.view.Load()
+		if v == nil {
+			return false
+		}
+		for k, verdict := range v.verdicts {
+			if k.Iface.Name == "utun16" && verdict.Reason == "the traffic path has no verified exit IP from timezone.exit_ip" {
+				return true
+			}
+		}
+		return false
+	})
+	if !blocked() || allowed() {
+		t.Fatal("an unlisted exit reopened the check rule")
 	}
 }

@@ -49,7 +49,10 @@ type Engine struct {
 	dns    *dnsmap.Map
 	pause  pauser
 
-	Resolver Resolver
+	// TimezoneGate reports why the macOS guard is closed, or an empty string
+	// when it is open. It is installed before the daemon starts its backends.
+	TimezoneGate func(config.TimezoneConfig) string
+	Resolver     Resolver
 	// ProcessLookup finds the process that owns a local socket endpoint; the
 	// proxy uses it to attribute client connections. nil disables lookups.
 	ProcessLookup func(proto string, local netip.AddrPort) (*procinfo.Process, error)
@@ -71,6 +74,23 @@ func New(cfg *config.Config, prober Prober, db geo.CountryDB, events *eventlog.W
 func (e *Engine) Update(cfg *config.Config) { e.cfg.Store(cfg) }
 
 func (e *Engine) Config() *config.Config { return e.cfg.Load() }
+
+func (e *Engine) TimezoneGateReason(cfg config.TimezoneConfig) string {
+	if e.TimezoneGate == nil || !cfg.GateEnabled() {
+		return ""
+	}
+	return e.TimezoneGate(cfg)
+}
+
+func (e *Engine) TimezoneExitReason(cfg config.TimezoneConfig, info *egress.Info, family int) string {
+	if e.TimezoneGate == nil || !cfg.GateEnabled() {
+		return ""
+	}
+	if info == nil || (family != 0 && info.Family != family) || !cfg.MatchesExit(info.PublicIP) {
+		return "the traffic path has no verified exit IP from timezone.exit_ip"
+	}
+	return ""
+}
 
 // DNS is the shared domain↔IP map fed by sniffers and by the engine's own lookups.
 func (e *Engine) DNS() *dnsmap.Map { return e.dns }
@@ -284,6 +304,9 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 	case config.ActionBlock:
 		res.Reason = "blocked by " + ruleLabel(rule)
 	case config.ActionCheck:
+		if res.Reason = e.TimezoneGateReason(cfg.Timezone); res.Reason != "" {
+			return res
+		}
 		targets := ips
 		if r.Via != "" {
 			// Every address leaves through the same proxy exit.
@@ -309,6 +332,16 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 			shown = res.Checks[i]
 		}
 		res.Reason = shown.Reason
+		if res.Allow && e.TimezoneGate != nil {
+			current := e.Config().Timezone
+			reason := e.TimezoneGateReason(current)
+			if reason == "" && current.GateEnabled() && current != cfg.Timezone {
+				reason = "timezone settings changed during the check"
+			}
+			if reason != "" {
+				res.Allow, res.Targets, res.Reason = false, nil, reason
+			}
+		}
 		if r.Via == "" && len(res.Targets) > 0 && len(res.Targets) < len(ips) {
 			res.Reason += fmt.Sprintf(" (%d of %d addresses blocked)", len(ips)-len(res.Targets), len(ips))
 		}
@@ -333,7 +366,8 @@ func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface 
 	}
 	var vis, src *egress.Info
 	var visErr, srcErr error
-	if rule.Check == config.CheckVisible || rule.Check == config.CheckBoth {
+	gated := e.TimezoneGate != nil && cfg.Timezone.GateEnabled()
+	if gated || rule.Check == config.CheckVisible || rule.Check == config.CheckBoth {
 		var info egress.Info
 		if info, visErr = e.prober.Interface(ctx, iface, family); visErr == nil {
 			vis = &info
@@ -345,12 +379,7 @@ func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface 
 			src = &info
 		}
 	}
-	if requireKnown && cfg.OnUnknownCountry == config.ActionAllow {
-		strict := *cfg
-		strict.OnUnknownCountry = config.ActionBlock
-		cfg = &strict
-	}
-	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr)
+	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr, requireKnown || gated)
 	return allow, reason, vis
 }
 
@@ -467,7 +496,8 @@ func (e *Engine) match(cfg *config.Config, names []string, ips []netip.Addr, pro
 func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, via string, countries []string, check string) TargetCheck {
 	tc := TargetCheck{IP: ip}
 	var visErr, srcErr error
-	if check == config.CheckVisible || check == config.CheckBoth {
+	gated := e.TimezoneGate != nil && cfg.Timezone.GateEnabled()
+	if gated || check == config.CheckVisible || check == config.CheckBoth {
 		var info egress.Info
 		if via != "" {
 			info, visErr = e.prober.Proxy(ctx, via)
@@ -484,7 +514,17 @@ func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.A
 			tc.Source = &info
 		}
 	}
-	tc.Pass, tc.Reason = verdict(cfg, countries, check, tc.Visible, visErr, tc.Source, srcErr)
+	tc.Pass, tc.Reason = verdict(cfg, countries, check, tc.Visible, visErr, tc.Source, srcErr, gated)
+	family := 0 // a local proxy chooses its own address family
+	if via == "" {
+		family = 4
+		if ip.Is6() {
+			family = 6
+		}
+	}
+	if reason := e.TimezoneExitReason(cfg.Timezone, tc.Visible, family); reason != "" {
+		tc.Pass, tc.Reason = false, reason
+	}
 	if tc.Source == nil && check == config.CheckVisible {
 		if info, ok := e.prober.SourceCached(); ok {
 			tc.Source = &info // informational only
@@ -494,7 +534,7 @@ func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.A
 }
 
 // verdict applies the country rules to already-probed egress information.
-func verdict(cfg *config.Config, countries []string, check string, vis *egress.Info, visErr error, src *egress.Info, srcErr error) (bool, string) {
+func verdict(cfg *config.Config, countries []string, check string, vis *egress.Info, visErr error, src *egress.Info, srcErr error, requireKnown bool) (bool, string) {
 	pass := true
 	var failed, passed []string
 	verify := func(kind string, info *egress.Info, err error) {
@@ -506,7 +546,7 @@ func verdict(cfg *config.Config, countries []string, check string, vis *egress.I
 			} else if info != nil {
 				why += fmt.Sprintf(" (%s via %s)", info.PublicIP, info.Interface)
 			}
-			if cfg.OnUnknownCountry == config.ActionAllow {
+			if !requireKnown && cfg.OnUnknownCountry == config.ActionAllow {
 				passed = append(passed, why+", allowed by on_unknown_country")
 				return
 			}

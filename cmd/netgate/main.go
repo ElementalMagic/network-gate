@@ -109,9 +109,13 @@ type app struct {
 	events *eventlog.Writer
 	engine *policy.Engine
 
-	powerState    atomic.Pointer[power.Event]
-	powerChanged  chan struct{}
-	powerFirewall func(context.Context, bool) error
+	powerState         atomic.Pointer[power.Event]
+	powerChanged       chan struct{}
+	powerFirewall      func(context.Context, bool) error
+	routeConfigChanged chan struct{}
+	systemZoneChanged  chan struct{}
+	zoneGate           *zoneGate
+	zoneGateChanged    func()
 }
 
 // openServiceLog appends to path, starting over once it exceeds 20 MB.

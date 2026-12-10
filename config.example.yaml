@@ -22,6 +22,13 @@ on_unknown_country: block
 # (то же самое, что флаг -system-proxy). Настройки восстанавливаются при выходе.
 system_proxy: false
 
+# Часовой пояс в установленной службе macOS.
+timezone:
+  mode: off                 # off | preview (только журнал) | apply (менять пояс)
+  exit_ip: "192.0.2.1, 192.0.2.2"  # замените на внешние IP вашего VPN
+  zone: Europe/Berlin
+  gate: false               # в apply ждать подтверждения IP VPN и пояса для правил check
+
 # Системный перехват всего трафика всех программ (TCP, UDP, QUIC) — нужен root/администратор:
 #   macOS — файрвол pf + отслеживание DNS; Windows — драйвер WinDivert (знает процесс каждого соединения).
 # На macOS pf не различает программы: правила с apps там соблюдаются через прокси и `netgate jail`.

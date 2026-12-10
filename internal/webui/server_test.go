@@ -360,7 +360,7 @@ func TestPutConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Rules = append(c.Rules, config.Rule{Name: "bank", Action: "check", Countries: []string{"ru"}, Check: "source", Match: []string{"bank.ru"}})
-	c.Timezone = config.TimezoneConfig{Mode: "preview", ExitIP: "192.0.2.1", Zone: "Europe/Berlin"}
+	c.Timezone = config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1", Zone: "Europe/Berlin", Gate: true}
 	good, _ := json.Marshal(&c)
 	host := strings.TrimPrefix(e.ts.URL, "http://")
 	b = expectStatus(t, e.do("PUT", "/api/config", string(good), e.bearer, header("Content-Type", "application/json; charset=utf-8"), header("Origin", "http://"+host)), http.StatusOK)

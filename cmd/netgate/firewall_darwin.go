@@ -30,6 +30,7 @@ func newFirewall(a *app) ([]backend.Backend, func(), error) {
 	}
 	b := pfgate.New(opts)
 	a.powerFirewall = b.PowerChange
+	a.zoneGateChanged = b.TimezoneGateChanged
 	return append([]backend.Backend{b}, out...), b.Reload, nil
 }
 
