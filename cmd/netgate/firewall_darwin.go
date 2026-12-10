@@ -29,6 +29,10 @@ func newFirewall(a *app) ([]backend.Backend, func(), error) {
 		}
 	}
 	b := pfgate.New(opts)
+	a.powerFirewall = b.PowerChange
+	a.zoneGateChanged = b.TimezoneGateChanged
+	a.closeZoneFirewall = b.CloseTimezoneGate
+	a.routeFirewall = b.RouteChanged
 	return append([]backend.Backend{b}, out...), b.Reload, nil
 }
 
@@ -55,7 +59,7 @@ func newRelay(a *app) (*relayBackend, error) {
 			errs = append(errs, err)
 			continue
 		}
-		srv := &redirect.Server{Decider: a.engine, Logger: a.log, PortLo: redirect.DefaultPortLo, PortHi: redirect.DefaultPortHi}
+		srv := &redirect.Server{Decider: a.engine, Checks: a.checks, Logger: a.log, PortLo: redirect.DefaultPortLo, PortHi: redirect.DefaultPortHi}
 		return &relayBackend{srv: srv, lns: []net.Listener{v4, v6}, port: uint16(port)}, nil
 	}
 	return nil, errors.Join(errs...)

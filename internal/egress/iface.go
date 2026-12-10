@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // RouteFor returns the interface name and local source address the kernel
@@ -27,14 +28,15 @@ func RouteFor(dst netip.Addr) (iface string, local netip.Addr, err error) {
 	}
 	local = c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
 	c.Close()
-	iface, err = interfaceWithAddr(local)
+	iface, err = InterfaceForAddr(local)
 	if err != nil {
 		return "", netip.Addr{}, err
 	}
 	return iface, local.WithZone(""), nil
 }
 
-func interfaceWithAddr(a netip.Addr) (string, error) {
+// InterfaceForAddr finds the interface owning a local address.
+func InterfaceForAddr(a netip.Addr) (string, error) {
 	if z := a.Zone(); z != "" {
 		if ifi, err := net.InterfaceByName(z); err == nil {
 			return ifi.Name, nil
@@ -51,6 +53,19 @@ func interfaceWithAddr(a netip.Addr) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("egress: no interface has address %s", a)
+}
+
+// BindSocket pins a TCP connection to the interface whose exit was checked.
+func BindSocket(iface string, dst netip.Addr, raw syscall.RawConn) error {
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return err
+	}
+	control := bindControl(ifi, familyOf(dst))
+	if control != nil {
+		return control("", "", raw)
+	}
+	return nil
 }
 
 // PhysicalInterface returns the interface that carries traffic outside any

@@ -360,6 +360,7 @@ func TestPutConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Rules = append(c.Rules, config.Rule{Name: "bank", Action: "check", Countries: []string{"ru"}, Check: "source", Match: []string{"bank.ru"}})
+	c.Timezone = config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1", Zone: "Europe/Berlin", Gate: true}
 	good, _ := json.Marshal(&c)
 	host := strings.TrimPrefix(e.ts.URL, "http://")
 	b = expectStatus(t, e.do("PUT", "/api/config", string(good), e.bearer, header("Content-Type", "application/json; charset=utf-8"), header("Origin", "http://"+host)), http.StatusOK)
@@ -373,6 +374,9 @@ func TestPutConfig(t *testing.T) {
 	}
 	if len(loaded.Rules) != 2 || loaded.Rules[1].Name != "bank" || loaded.Rules[1].Countries[0] != "RU" || loaded.Rules[1].Check != "source" {
 		t.Fatalf("saved rules: %+v", loaded.Rules)
+	}
+	if saved.Timezone != c.Timezone || loaded.Timezone != c.Timezone || e.engine.Config().Timezone != c.Timezone {
+		t.Fatal("timezone rule lost across save/reload")
 	}
 	if live := e.engine.Config(); len(live.Rules) != 2 || live.Path != e.cfgPath || live.Rules[1].Matcher == nil {
 		t.Fatalf("engine not updated: %+v", live.Rules)
@@ -550,6 +554,18 @@ func TestStaticAssets(t *testing.T) {
 	expectStatus(t, e.do("GET", "/assets/nope.css", ""), http.StatusNotFound)
 	expectStatus(t, e.do("GET", "/assets/", ""), http.StatusNotFound)
 	expectStatus(t, e.do("GET", "/assets/js", ""), http.StatusNotFound)
+}
+
+func TestTimezoneModeTextDescribesRestore(t *testing.T) {
+	js, err := staticFS.ReadFile("static/js/settings.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range []string{"'off', 'Выключено', 'Восстановить исходный", "'preview', 'Только журнал', 'Восстановить исходный"} {
+		if !strings.Contains(string(js), option) {
+			t.Errorf("missing restore message for %s", option)
+		}
+	}
 }
 
 func TestLoginURL(t *testing.T) {

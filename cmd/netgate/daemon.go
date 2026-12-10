@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -16,6 +17,8 @@ import (
 
 	"netgate/internal/backend"
 	"netgate/internal/config"
+	"netgate/internal/egress"
+	"netgate/internal/power"
 	"netgate/internal/procinfo"
 	"netgate/internal/proxy"
 	"netgate/internal/service"
@@ -24,7 +27,7 @@ import (
 	"netgate/internal/webui"
 )
 
-const version = "0.4.0"
+const version = "0.4.3"
 
 func cmdRun(args []string) error {
 	fs, cfgPath := newFlags("run")
@@ -46,6 +49,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		return err
 	}
 	defer a.events.Close()
+	a.setupZoneGate()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -53,7 +57,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 	if err != nil {
 		return fmt.Errorf("proxy: %w", err)
 	}
-	px := &proxyBackend{srv: &proxy.Server{Addr: a.cfg.Listen, Decider: a.engine, Logger: a.log}, ln: ln}
+	px := &proxyBackend{srv: &proxy.Server{Addr: a.cfg.Listen, Decider: a.engine, Checks: a.checks, Logger: a.log}, ln: ln}
 	backends := []backend.Backend{px}
 
 	reloadFirewall := func() {}
@@ -76,6 +80,9 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		return out
 	}
 
+	a.powerChanged = make(chan struct{}, 1)
+	a.routeConfigChanged = make(chan struct{}, 1)
+	a.defaultRouteChanged = make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	for _, b := range backends {
 		wg.Add(1)
@@ -93,9 +100,34 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		a.prober.SetPrefer(proberPrefer(a.engine.Config()))
 		reloadFirewall()
 		warmer.Kick()
+		select {
+		case a.routeConfigChanged <- struct{}{}:
+		default:
+		}
 	})
 	a.engine.OnPauseChange(reloadFirewall)
-	go a.watchDefaultRoute(ctx)
+	wg.Go(func() { a.watchSource(ctx) })
+	wg.Go(func() { a.watchSystemZone(ctx) })
+	wg.Go(func() { a.watchRouteChanges(ctx) })
+	wg.Go(func() { a.watchDefaultRoute(ctx) })
+	wg.Go(func() {
+		power.Run(ctx, a.log, func(event power.Event) { a.onPower(ctx, event) }, func(err error) {
+			if a.zoneGate == nil {
+				return
+			}
+			a.zoneGate.powerAvailable(err)
+			if !a.engine.Config().Timezone.GateEnabled() {
+				return
+			}
+			if err != nil {
+				a.checks.Revoke()
+			}
+			if a.zoneGateChanged != nil {
+				a.zoneGateChanged()
+			}
+			a.kickRouteProbe()
+		})
+	})
 
 	if a.cfg.UI.Listen != "off" {
 		if err := a.startUI(ctx, statuses, &wg); err != nil {
@@ -195,6 +227,11 @@ func (p *proxyBackend) Status() backend.Status {
 	if e, ok := p.lastErr.Load().(string); ok {
 		st.Error = e
 	}
+	if checks := p.srv.Checks; checks != nil {
+		if reason := checks.Reason(); reason != "" {
+			st.Detail["timezone_gate"] = reason
+		}
+	}
 	return st
 }
 
@@ -230,13 +267,64 @@ func (a *app) watchConfig(ctx context.Context, path string, onReload func()) {
 	}
 }
 
-// watchDefaultRoute logs the real and default-route countries at startup and
-// whenever they change (e.g. a VPN connects or drops).
-func (a *app) watchDefaultRoute(ctx context.Context) {
-	var lastSrc, lastVis string
+// The IOKit callback acknowledges sleep immediately after this returns.
+const powerCloseBudget = 2 * time.Second
+
+func (a *app) onPower(ctx context.Context, event power.Event) {
+	asleep := event == power.Sleep
+	if a.engine.Config().Timezone.GateEnabled() {
+		// Invalidate the previous confirmation before revoking sockets. A wake
+		// becomes visible to the probe loop only after the pf close attempt.
+		closing := power.Sleep
+		a.powerState.Store(&closing)
+		a.checks.Revoke()
+		a.prober.Invalidate()
+		if a.powerFirewall != nil {
+			pfCtx, cancel := context.WithTimeout(ctx, powerCloseBudget)
+			err := a.powerFirewall(pfCtx, asleep)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				a.log.Warn("power: could not confirm pf check rules are closed", "err", err)
+			}
+		}
+	} else if asleep {
+		a.powerState.Store(&event)
+		return
+	} else {
+		a.prober.Invalidate()
+	}
+	a.powerState.Store(&event)
+	if !asleep {
+		a.log.Info("power: wake detected", "dark", event == power.DarkWake)
+	}
+	a.kickRouteProbe()
+}
+
+func (a *app) refreshFirewallRoute(ctx context.Context, iface string, family int) {
+	if a.routeFirewall == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, powerCloseBudget)
+	defer cancel()
+	if err := a.routeFirewall(closeCtx, iface, family); err != nil && ctx.Err() == nil {
+		a.log.Warn("timezone: could not confirm pf closure after route change", "err", err)
+	}
+}
+
+func (a *app) kickRouteProbe() {
+	select {
+	case a.powerChanged <- struct{}{}:
+	default:
+	}
+}
+
+const routeProbeInterval = 15 * time.Second
+
+func (a *app) watchSource(ctx context.Context) {
+	var lastSrc string
 	for {
 		if src, err := a.prober.Source(ctx); err != nil {
-			if lastSrc != "error" {
+			if lastSrc != "error" && ctx.Err() == nil {
 				a.log.Warn("source (real location) unknown", "err", err)
 			}
 			lastSrc = "error"
@@ -244,19 +332,232 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 			a.log.Info("source (real location)", "country", orUnknown(src.Country), "ip", src.PublicIP, "iface", src.Interface)
 			lastSrc = k
 		}
-		if vis, err := a.prober.Visible(ctx, defaultRouteProbes[0]); err != nil {
-			if lastVis != "error" {
-				a.log.Warn("visible country via default route unknown", "err", err)
-			}
-			lastVis = "error"
-		} else if k := vis.Interface + vis.Country + vis.PublicIP.String(); k != lastVis {
-			a.log.Info("visible to servers via default route", "country", orUnknown(vis.Country), "ip", vis.PublicIP, "iface", vis.Interface)
-			lastVis = k
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(15 * time.Second):
+		case <-time.After(routeProbeInterval):
+		}
+	}
+}
+
+// watchDefaultRoute logs changes to the main route and updates the system
+// timezone. A power transition cancels old work, even if a probe is blocked.
+func (a *app) watchDefaultRoute(ctx context.Context) {
+	z := newZoneController()
+	defer z.observe(a, config.TimezoneConfig{}, "")
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	routeTick := time.NewTicker(2 * time.Second)
+	defer routeTick.Stop()
+	type result struct {
+		info egress.Info
+		err  error
+	}
+	var done <-chan result
+	var cancelProbe context.CancelFunc = func() {}
+	defer func() { cancelProbe() }()
+	var probingPower *power.Event
+	var probeConfig config.TimezoneConfig
+	var probePath, lastPath *routePath
+	var checkingConfig = a.engine.Config().Timezone
+	var fastRetry bool
+	invalidate := func() {
+		cancelProbe()
+		done = nil
+	}
+	var recovering bool
+	var lastGateReason string
+	gateActive := false
+	updateGate := func(cfg config.TimezoneConfig) string {
+		reason := a.engine.TimezoneGateReason(cfg)
+		active := a.zoneGate != nil && cfg.GateEnabled()
+		if reason != lastGateReason || active != gateActive {
+			if active && reason != "" {
+				a.checks.Revoke()
+			}
+			if a.zoneGateChanged != nil {
+				a.zoneGateChanged()
+			}
+			if active {
+				if reason == "" {
+					a.log.Info("timezone gate: VPN exit and system zone confirmed", "zone", cfg.Zone)
+				} else {
+					a.log.Info("timezone gate: "+reason, "zone", cfg.Zone)
+				}
+			}
+			lastGateReason, gateActive = reason, active
+		}
+		return reason
+	}
+	guardZone := func(cfg config.TimezoneConfig, work func()) {
+		if a.zoneGate == nil || !cfg.GateEnabled() {
+			work()
+			return
+		}
+		closePF := func(ctx context.Context) error {
+			updateGate(cfg)
+			if a.closeZoneFirewall != nil {
+				return a.closeZoneFirewall(ctx)
+			}
+			return nil
+		}
+		deadline, cancel := context.WithTimeout(ctx, powerCloseBudget)
+		defer cancel()
+		if err := a.zoneGate.holdForZoneChange(deadline, cfg, closePF, work); err != nil && ctx.Err() == nil {
+			a.log.Warn("timezone: waiting for pf to confirm the gate is closed", "err", err)
+		}
+		updateGate(cfg)
+	}
+	updateGate(checkingConfig)
+	observe := func(cfg config.TimezoneConfig, ip string) {
+		if a.zoneGate != nil && cfg.GateEnabled() && ip != "" {
+			if addr, err := netip.ParseAddr(ip); err == nil && !cfg.MatchesExit(addr) {
+				a.zoneGate.repairing.Store(true)
+			}
+		}
+		guardZone(cfg, func() { z.observe(a, cfg, ip) })
+	}
+	refreshPath := func(reverifyPF bool) {
+		cfg := a.engine.Config().Timezone
+		if a.zoneGate == nil || (cfg.Mode != "apply" && cfg.Mode != "preview") {
+			return
+		}
+		if path := a.zoneGate.snapshot(); path != lastPath {
+			lastPath = path
+			a.prober.Invalidate()
+			invalidate()
+			updateGate(cfg)
+			if reverifyPF && cfg.GateEnabled() {
+				a.refreshFirewallRoute(ctx, "", 0)
+			}
+			timer.Reset(0)
+		}
+	}
+	var lastVis string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.systemZoneChanged:
+			cfg := a.engine.Config().Timezone
+			if cfg.GateEnabled() {
+				guardZone(cfg, func() { z.repair(a, cfg) })
+				if a.zoneGate.repairing.Load() {
+					timer.Reset(3 * time.Second)
+				}
+			}
+		case <-routeTick.C:
+			refreshPath(true)
+		case <-a.defaultRouteChanged:
+			refreshPath(false)
+		case <-a.routeConfigChanged:
+			cfg := a.engine.Config().Timezone
+			if checkingConfig == cfg {
+				continue
+			}
+			checkingConfig = cfg
+			if cfg.GateEnabled() {
+				a.checks.Revoke()
+			} else if a.zoneGate != nil {
+				a.zoneGate.repairing.Store(false)
+			}
+			updateGate(cfg)
+			invalidate()
+			observe(cfg, "")
+			timer.Reset(0)
+		case <-a.powerChanged:
+			cfg := a.engine.Config().Timezone
+			updateGate(cfg)
+			invalidate()
+			event := a.powerState.Load()
+			if event != nil && *event == power.Sleep {
+				timer.Stop()
+				continue
+			}
+			recovering = true
+			fastRetry = cfg.GateEnabled() && a.zoneGate != nil
+			observe(cfg, "")
+			timer.Reset(0)
+		case <-timer.C:
+			invalidate()
+			probingPower = a.powerState.Load()
+			if probingPower != nil && *probingPower == power.Sleep {
+				continue
+			}
+			probeConfig = a.engine.Config().Timezone
+			probeCtx, cancel := context.WithCancel(ctx)
+			cancelProbe = cancel
+			probePath = nil
+			if a.zoneGate != nil && (probeConfig.Mode == "apply" || probeConfig.Mode == "preview") {
+				probePath = a.zoneGate.snapshot()
+				if lastPath != nil && probePath != lastPath && probeConfig.GateEnabled() {
+					a.prober.Invalidate()
+					updateGate(probeConfig)
+					a.refreshFirewallRoute(ctx, "", 0)
+				}
+				lastPath = probePath
+			}
+			if a.zoneGate != nil && (recovering || probePath != nil) {
+				probeCtx = egress.WithFreshProbes(probeCtx)
+			}
+			out := make(chan result, 1)
+			done = out
+			go func() {
+				info, err := a.prober.Visible(probeCtx, defaultRouteProbes[0])
+				out <- result{info, err}
+			}()
+		case r := <-done:
+			cancelProbe()
+			done = nil
+			if ctx.Err() != nil || probingPower != a.powerState.Load() {
+				continue
+			}
+			cfg := a.engine.Config().Timezone
+			if cfg != probeConfig {
+				updateGate(cfg)
+				timer.Reset(0)
+				continue
+			}
+			ip := netip.Addr{}
+			vis, err := r.info, r.err
+			if err == nil {
+				ip = vis.PublicIP
+			}
+			if probePath != nil {
+				current := a.zoneGate.snapshot()
+				if current != probePath || (err == nil && !routeExit(probePath, current, vis).IsValid()) {
+					a.prober.Invalidate()
+					updateGate(cfg)
+					timer.Reset(0)
+					continue
+				}
+			}
+			if a.zoneGate != nil {
+				a.zoneGate.observe(cfg, probingPower, probePath, ip)
+				updateGate(cfg)
+			}
+			observation := ""
+			if ip.IsValid() {
+				observation = ip.String()
+			}
+			observe(cfg, observation)
+			reason := updateGate(cfg)
+			if err != nil {
+				if lastVis != "error" {
+					a.log.Warn("visible country via default route unknown", "err", err)
+				}
+				lastVis = "error"
+			} else if k := vis.Interface + vis.Country + vis.PublicIP.String(); k != lastVis {
+				a.log.Info("visible to servers via default route", "country", orUnknown(vis.Country), "ip", vis.PublicIP, "iface", vis.Interface)
+				lastVis = k
+			}
+			delay := routeProbeInterval
+			if (fastRetry && reason == waitingForVPN) || reason == waitingForZone {
+				delay = 3 * time.Second
+			} else {
+				recovering, fastRetry = false, false
+			}
+			timer.Reset(delay)
 		}
 	}
 }

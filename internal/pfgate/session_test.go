@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"netgate/internal/config"
 	"netgate/internal/egress"
 	"netgate/internal/policy"
 )
@@ -412,4 +414,540 @@ func TestSessionAppRedirect(t *testing.T) {
 	if sk := b.Status().Detail["skipped_rules"].([]string); !slices.Equal(sk, []string{"terminal"}) {
 		t.Errorf("skipped = %v", sk)
 	}
+}
+
+func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	cfg.OnUnknownCountry = config.ActionAllow
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	nw := &fakeNet{}
+	nw.set(netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{pf: pf, interfaces: nw.list, settle: 10 * time.Millisecond, resolver: fakeResolver{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- b.runSession(ctx, s.run) }()
+	defer func() { cancel(); <-done }()
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	blocked := func() bool { return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n") }
+
+	waitFor(t, "verified tunnel", allowed)
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked() {
+		t.Fatal("sleep acknowledged with permissions still installed")
+	}
+	prober.set("utun16", "")
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fresh unknown verdict honoring on_unknown_country", func() bool {
+		v := s.view.Load()
+		if v != nil {
+			for k, verdict := range v.verdicts {
+				if k.Iface.Name == "utun16" && verdict.Allow && strings.Contains(verdict.Reason, "allowed by on_unknown_country") {
+					return allowed()
+				}
+			}
+		}
+		return false
+	})
+
+	// A wake without an earlier sleep callback must also flush stale permissions.
+	prober.set("utun16", "NL")
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fresh blocked verdict after wake without sleep notification", blocked)
+
+}
+
+func TestSessionTimezoneGateUpdatesRules(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var ready atomic.Bool
+	eng.TimezoneGate = func(config.TimezoneConfig) string {
+		if ready.Load() {
+			return ""
+		}
+		return "waiting for timezone"
+	}
+	b := New(Options{Engine: eng, Logger: discard})
+	nw := &fakeNet{}
+	nw.set(netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{pf: pf, interfaces: nw.list, resolver: fakeResolver{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	blocked := func() bool { return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n") }
+
+	waitFor(t, "verified interface with a closed timezone gate", func() bool {
+		for _, iface := range b.Status().Detail["interfaces"].([]ifaceStatus) {
+			if iface.Name == "utun16" && iface.Country == "DE" {
+				return true
+			}
+		}
+		return false
+	})
+	if !blocked() || allowed() {
+		t.Fatal("country verification bypassed the closed gate")
+	}
+	ready.Store(true)
+	b.TimezoneGateChanged()
+	waitFor(t, "open timezone gate", allowed)
+	ready.Store(false)
+	b.TimezoneGateChanged()
+	waitFor(t, "closed timezone gate after zone drift", blocked)
+
+	// A German egress that is not one of the configured exits stays blocked.
+	other := *cfg
+	other.Timezone.ExitIP = "192.0.2.201"
+	ready.Store(true)
+	eng.Update(&other)
+	b.Reload()
+	waitFor(t, "new exit settings applied", func() bool {
+		v := s.view.Load()
+		if v == nil {
+			return false
+		}
+		for k, verdict := range v.verdicts {
+			if k.Iface.Name == "utun16" && verdict.Reason == "the traffic path has no verified exit IP from timezone.exit_ip" {
+				return true
+			}
+		}
+		return false
+	})
+	if !blocked() || allowed() {
+		t.Fatal("an unlisted exit reopened the check rule")
+	}
+}
+
+type interceptPF struct {
+	*fakePF
+	beforeLoad func(context.Context) error
+}
+
+func (p *interceptPF) LoadRules(ctx context.Context, ruleset string) error {
+	if err := p.beforeLoad(ctx); err != nil {
+		return err
+	}
+	return p.fakePF.LoadRules(ctx, ruleset)
+}
+
+func startWakeSession(t *testing.T, eng *policy.Engine, pf pfControl, devs ...netIface) (*Backend, context.Context) {
+	t.Helper()
+	b := New(Options{Engine: eng, Logger: discard})
+	s := newSession(b, hooks{pf: pf, interfaces: func() ([]netIface, error) { return devs, nil },
+		resolver: fakeResolver{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- b.runSession(ctx, s.run) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return b, ctx
+}
+
+func TestSleepRevocationInterruptsAndRetriesRuleLoads(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var ready atomic.Bool
+	ready.Store(true)
+	eng.TimezoneGate = func(config.TimezoneConfig) string {
+		if ready.Load() {
+			return ""
+		}
+		return "gate closed"
+	}
+	var armed atomic.Bool
+	var attempts atomic.Int32
+	started := make(chan struct{})
+	retrying := make(chan struct{})
+	finish := make(chan struct{})
+	pf := &interceptPF{fakePF: &fakePF{tables: map[string][]string{}}, beforeLoad: func(ctx context.Context) error {
+		if !armed.Load() {
+			return nil
+		}
+		switch attempts.Add(1) {
+		case 1:
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		case 2:
+			return errors.New("temporary load failure")
+		case 3:
+			close(retrying)
+			select {
+			case <-finish:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "verified tunnel", allowed)
+	armed.Store(true)
+	ready.Store(false)
+	b.TimezoneGateChanged()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("ordinary load did not start")
+	}
+	result := make(chan error, 1)
+	go func() { result <- b.PowerChange(ctx, true) }()
+	select {
+	case <-retrying:
+	case <-ctx.Done():
+		t.Fatal("sleep did not interrupt the ordinary load and retry the failed revoke")
+	}
+	if !allowed() {
+		t.Fatal("test did not keep actual permissions installed during delayed load")
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("sleep acknowledged before load completed: %v", err)
+	default:
+	}
+	close(finish)
+	if err := <-result; err != nil || allowed() {
+		t.Fatalf("sleep completed with err %v, permissions open = %v", err, allowed())
+	}
+}
+
+func TestWakeClosesRulesAfterUnconfirmedSleep(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var fail atomic.Bool
+	pf := &interceptPF{fakePF: &fakePF{tables: map[string][]string{}}, beforeLoad: func(context.Context) error {
+		if fail.Load() {
+			return errors.New("cannot close rules")
+		}
+		return nil
+	}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "verified tunnel", allowed)
+	fail.Store(true)
+	deadline, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	if err := b.PowerChange(deadline, true); !errors.Is(err, context.DeadlineExceeded) || !allowed() {
+		t.Fatalf("unconfirmed sleep load: error %v, prior permissions installed = %v", err, allowed())
+	}
+	prober.set("utun16", "NL")
+	fail.Store(false)
+	if err := b.PowerChange(ctx, false); err != nil || allowed() {
+		t.Fatalf("wake did not close the old rules: error %v, old permissions installed = %v", err, allowed())
+	}
+}
+
+type slowFamilyProber struct {
+	*fakeProber
+	release chan struct{}
+}
+
+func (p *slowFamilyProber) Interface(ctx context.Context, iface string, family int) (egress.Info, error) {
+	if family == 6 {
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return egress.Info{}, ctx.Err()
+		}
+	}
+	return p.fakeProber.Interface(ctx, iface, family)
+}
+
+func TestWakeAppliesReadyIPv4WhileIPv6IsPending(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	prober := &slowFamilyProber{fakeProber: &fakeProber{}, release: make(chan struct{})}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}})
+	allowed4 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	allowed6 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet6 to <ng_r0>") }
+	waitFor(t, "initial IPv4 verdict", allowed4)
+	if err := b.PowerChange(ctx, true); err != nil || allowed4() {
+		t.Fatalf("sleep did not revoke IPv4: %v", err)
+	}
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fresh IPv4 verdict while IPv6 is still probing", allowed4)
+	if allowed6() {
+		t.Fatal("IPv6 opened without a verdict")
+	}
+	close(prober.release)
+	waitFor(t, "fresh IPv6 verdict", allowed6)
+}
+
+func TestGateOffEndsFastRecoveryAfterFirstVerdictRound(t *testing.T) {
+	cfg := testConfig(t)
+	eng := policy.New(cfg, &fakeProber{}, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	s := newSession(b, hooks{pf: &fakePF{tables: map[string][]string{}}})
+	s.cfg, s.retryUntil, s.verdictBusy = cfg, time.Now().Add(wakeRetryWindow), true
+	s.settleTimer = time.NewTimer(time.Hour)
+	defer s.settleTimer.Stop()
+	s.settleTimer.Stop()
+	s.onVerdicts(context.Background(), verdictResult{cgen: s.cgen, done: true})
+	if !s.retryUntil.IsZero() {
+		t.Fatal("gate off: continued fast recovery despite a complete verdict round")
+	}
+}
+
+func TestRouteChangeDiscardsPreviouslyAllowedInterfaceVerdicts(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "verified tunnel", allowed)
+	prober.set("utun16", "NL")
+	if err := b.RouteChanged(ctx, "", 0); err != nil || allowed() {
+		t.Fatalf("changed default route retained prior permissions: error %v, open = %v", err, allowed())
+	}
+}
+
+type retryFamilyProber struct {
+	fallback6 bool
+	*fakeProber
+	woke   atomic.Bool
+	calls4 atomic.Int32
+	calls6 atomic.Int32
+}
+
+func (p *retryFamilyProber) Interface(ctx context.Context, iface string, family int) (egress.Info, error) {
+	if p.woke.Load() {
+		if family == 6 {
+			if p.calls6.Add(1) == 1 && p.fallback6 {
+				return p.fakeProber.Interface(ctx, iface, 4)
+			}
+		} else if p.calls4.Add(1) == 1 && !p.fallback6 {
+			return egress.Info{}, errors.New("IPv4 tunnel is still settling")
+		}
+	}
+	info, err := p.fakeProber.Interface(ctx, iface, family)
+	if family == 6 {
+		info.PublicIP = netip.MustParseAddr("2001:db8::200")
+	}
+	return info, err
+}
+
+func TestWakeRetriesFailedIPv4WhileIPv6IsAllowed(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{
+		Mode: "apply", Gate: true, ExitIP: "192.0.2.200, 2001:db8::200", Zone: "Europe/Berlin",
+	}
+	prober := &retryFamilyProber{fakeProber: &fakeProber{}}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return "" }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}})
+	allowed4 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	allowed6 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet6 to <ng_r0>") }
+	waitFor(t, "initial verdicts", func() bool { return allowed4() && allowed6() })
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	prober.woke.Store(true)
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "IPv6 after wake", allowed6)
+	waitFor(t, "fast IPv4 retry after wake", allowed4)
+	if n4, n6 := prober.calls4.Load(), prober.calls6.Load(); n4 != 2 || n6 != 1 {
+		t.Fatalf("IPv4 calls = %d, IPv6 calls = %d; only failed IPv4 should retry", n4, n6)
+	}
+}
+
+func TestSleepGateDisabledByReloadResumesFirewallVerdicts(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "initial verdict", allowed)
+	if err := b.PowerChange(ctx, true); err != nil || allowed() {
+		t.Fatalf("sleep revocation: error %v, open = %v", err, allowed())
+	}
+
+	eng.Update(testConfig(t))
+	b.Reload()
+	// The daemon will not send PowerChange to pf for this configuration.
+	waitFor(t, "plain check verdict after disabling the gate", allowed)
+}
+
+func TestWakeRetriesIPv6AfterIPv4Fallback(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{
+		Mode: "apply", Gate: true, ExitIP: "192.0.2.200, 2001:db8::200", Zone: "Europe/Berlin",
+	}
+	prober := &retryFamilyProber{fakeProber: &fakeProber{}, fallback6: true}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return "" }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}})
+	allowed6 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet6 to <ng_r0>") }
+	waitFor(t, "initial IPv6 verdict", allowed6)
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	prober.woke.Store(true)
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fast IPv6 retry after IPv4 fallback", allowed6)
+	if got := prober.calls6.Load(); got != 2 {
+		t.Fatalf("IPv6 path: got %d attempts, want 2", got)
+	}
+}
+
+func TestLateSleepAfterGateOffReloadKeepsFirewallOpen(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "initial verdict", allowed)
+	// The power handler reads gate=true, then pf applies the config with gate off.
+	if !eng.Config().Timezone.GateEnabled() {
+		t.Fatal("expected the daemon to enqueue a sleep event")
+	}
+	next := testConfig(t)
+	next.Rules[0].Name = "reloaded"
+	eng.Update(next)
+	b.Reload()
+	waitFor(t, "gate-off config applied", func() bool {
+		rules := b.Status().Detail["rules"].([]ruleStatus)
+		return len(rules) > 0 && rules[0].Name == "reloaded" && allowed()
+	})
+	if err := b.PowerChange(ctx, true); err != nil || !allowed() {
+		t.Fatalf("late sleep closed gate-off check rules: error %v, open = %v", err, allowed())
+	}
+}
+
+func TestRouteChangeRevokesOnlyAffectedInterfaceFamily(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	prober.set("utun17", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	var capture atomic.Bool
+	closed := make(chan string, 1)
+	hooked := &routeTestPF{fakePF: pf, capture: &capture, closed: closed}
+	b, ctx := startWakeSession(t, eng, hooked,
+		netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+			Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}},
+		netIface{Name: "utun17", Index: 34, Flags: net.FlagUp,
+			Addrs: []netip.Addr{netip.MustParseAddr("2001:db8::2")}},
+	)
+	allowed := func(iface, family string) bool {
+		return strings.Contains(pf.rules(), "pass out on "+iface+" "+family+" to <ng_r0>")
+	}
+	waitFor(t, "initial verdicts", func() bool {
+		return allowed("utun16", "inet") && allowed("utun16", "inet6") && allowed("utun17", "inet6")
+	})
+	// Capture the priority rewrite, before any fresh verdict can be applied.
+	capture.Store(true)
+	if err := b.RouteChanged(ctx, "utun16", 6); err != nil {
+		t.Fatal(err)
+	}
+	var closedRules string
+	select {
+	case closedRules = <-closed:
+	case <-ctx.Done():
+		t.Fatal("route change did not rewrite the firewall rules")
+	}
+	if !strings.Contains(closedRules, "pass out on utun17 inet6 to <ng_r0>") ||
+		!strings.Contains(closedRules, "pass out on utun16 inet to <ng_r0>") ||
+		strings.Contains(closedRules, "pass out on utun16 inet6 to <ng_r0>") {
+		t.Fatalf("route change did not isolate the affected IPv6 tunnel:\n%s", closedRules)
+	}
+}
+
+type routeTestPF struct {
+	*fakePF
+	capture *atomic.Bool
+	closed  chan string
+}
+
+func (p *routeTestPF) LoadRules(ctx context.Context, ruleset string) error {
+	if p.capture.Swap(false) {
+		p.closed <- ruleset
+	}
+	return p.fakePF.LoadRules(ctx, ruleset)
+}
+
+func TestGateOpeningReprobesPathsThatFailedEarlier(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{} // the tunnel passes no traffic yet: every probe fails
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var reason atomic.Pointer[string]
+	waiting := "waiting for a verified VPN exit"
+	reason.Store(&waiting)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return *reason.Load() }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, _ := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "closed rules", func() bool { return strings.Contains(pf.rules(), "ng_r0") })
+	time.Sleep(100 * time.Millisecond) // let the failed verdict round finish
+	if allowed() {
+		t.Fatal("check traffic allowed while every probe fails")
+	}
+
+	// Later the tunnel recovers and the daemon confirms the exit and zone.
+	prober.set("utun16", "DE")
+	open := ""
+	reason.Store(&open)
+	b.TimezoneGateChanged()
+	waitFor(t, "fresh verdict once the gate opens (not the minute re-verification)", allowed)
 }

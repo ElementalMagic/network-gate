@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"netgate/internal/config"
@@ -49,7 +50,10 @@ type Engine struct {
 	dns    *dnsmap.Map
 	pause  pauser
 
-	Resolver Resolver
+	// TimezoneGate reports why the macOS guard is closed, or an empty string
+	// when it is open. It is installed before the daemon starts its backends.
+	TimezoneGate func(config.TimezoneConfig) string
+	Resolver     Resolver
 	// ProcessLookup finds the process that owns a local socket endpoint; the
 	// proxy uses it to attribute client connections. nil disables lookups.
 	ProcessLookup func(proto string, local netip.AddrPort) (*procinfo.Process, error)
@@ -72,6 +76,23 @@ func (e *Engine) Update(cfg *config.Config) { e.cfg.Store(cfg) }
 
 func (e *Engine) Config() *config.Config { return e.cfg.Load() }
 
+func (e *Engine) TimezoneGateReason(cfg config.TimezoneConfig) string {
+	if e.TimezoneGate == nil || !cfg.GateEnabled() {
+		return ""
+	}
+	return e.TimezoneGate(cfg)
+}
+
+func (e *Engine) TimezoneExitReason(cfg config.TimezoneConfig, info *egress.Info, family int) string {
+	if e.TimezoneGate == nil || !cfg.GateEnabled() {
+		return ""
+	}
+	if info == nil || (family != 0 && info.Family != family) || !cfg.MatchesExit(info.PublicIP) {
+		return "the traffic path has no verified exit IP from timezone.exit_ip"
+	}
+	return ""
+}
+
 // DNS is the shared domain↔IP map fed by sniffers and by the engine's own lookups.
 func (e *Engine) DNS() *dnsmap.Map { return e.dns }
 
@@ -88,7 +109,8 @@ type Request struct {
 	// Via is the URL of a local proxy ("http://127.0.0.1:10809") the
 	// program asked to connect to Host: the destination sees the proxy's
 	// exit, so that is what the country check probes.
-	Via string
+	Via     string
+	LocalIP netip.Addr // source address the macOS relay must bind to
 }
 
 // TargetCheck is the country check result for one destination address.
@@ -122,7 +144,8 @@ func (e *Engine) Decide(ctx context.Context, r proxy.Request) proxy.Decision {
 		e.setProcess(&res.Event, e.lookupClient(r.Client))
 	}
 	e.record(res.Event, res.Watched)
-	return proxy.Decision{Allow: res.Allow, Targets: res.Targets, Reason: res.Reason}
+	return proxy.Decision{Allow: res.Allow, Targets: res.Targets, Reason: res.Reason,
+		Check: res.Event.Action == config.ActionCheck, Control: e.dialControl(res, netip.Addr{})}
 }
 
 // Flow is a connection seen by a packet-level backend: the destination is
@@ -144,16 +167,23 @@ type Flow struct {
 }
 
 type FlowVerdict struct {
-	Allow  bool   `json:"allow"`
-	Reason string `json:"reason"`
-	Rule   string `json:"rule,omitempty"`
+	Allow   bool                                    `json:"allow"`
+	Reason  string                                  `json:"reason"`
+	Rule    string                                  `json:"rule,omitempty"`
+	Check   bool                                    `json:"-"`
+	Control func(netip.Addr, syscall.RawConn) error `json:"-"`
 }
 
 // DecideFlow evaluates and records one flow from a packet-level backend.
 func (e *Engine) DecideFlow(ctx context.Context, f Flow) FlowVerdict {
-	res := e.Evaluate(ctx, flowRequest(f))
+	req := flowRequest(f)
+	res := e.Evaluate(ctx, req)
 	e.record(res.Event, res.Watched)
-	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
+	v := FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule, Check: res.Event.Action == config.ActionCheck}
+	if f.Backend == "redirect" {
+		v.Control = e.dialControl(res, req.LocalIP)
+	}
+	return v
 }
 
 // RecheckFlow re-evaluates a flow that already has a verdict (backends call
@@ -168,6 +198,40 @@ func (e *Engine) RecheckFlow(ctx context.Context, f Flow, wasAllowed bool) FlowV
 	return FlowVerdict{Allow: res.Allow, Reason: res.Reason, Rule: res.Event.Rule}
 }
 
+// Re-check the current gate and the specific path before the kernel starts
+// the TCP handshake. Pin its socket so it cannot migrate to an unchecked path.
+func (e *Engine) dialControl(res Result, local netip.Addr) func(netip.Addr, syscall.RawConn) error {
+	if e.TimezoneGate == nil || !res.Allow || res.Event.Action != config.ActionCheck {
+		return nil
+	}
+	return func(ip netip.Addr, raw syscall.RawConn) error {
+		cfg := e.Config().Timezone
+		if !cfg.GateEnabled() {
+			return nil
+		}
+		if reason := e.TimezoneGateReason(cfg); reason != "" {
+			return fmt.Errorf("%s", reason)
+		}
+		for _, tc := range res.Checks {
+			if tc.IP != ip || !tc.Pass || tc.Visible == nil {
+				continue
+			}
+			var iface string
+			var err error
+			if local.IsValid() {
+				iface, err = egress.InterfaceForAddr(local)
+			} else {
+				iface, _, err = egress.RouteFor(ip)
+			}
+			if err != nil || iface != tc.Visible.Interface || !cfg.MatchesExit(tc.Visible.PublicIP) {
+				break
+			}
+			return egress.BindSocket(iface, ip, raw)
+		}
+		return fmt.Errorf("traffic path changed during the check")
+	}
+}
+
 func flowRequest(f Flow) Request {
 	req := Request{
 		Backend: f.Backend, Proto: f.Proto, Host: f.Dst.Addr().Unmap().String(), Port: f.Dst.Port(),
@@ -175,6 +239,9 @@ func flowRequest(f Flow) Request {
 	}
 	if f.Src.IsValid() {
 		req.Client = f.Src.String()
+		if f.Backend == "redirect" {
+			req.LocalIP = f.Src.Addr()
+		}
 	}
 	if f.Via != "" {
 		req.Host, req.Port, req.Via, req.Hosts = f.Host, f.Port, f.Via, nil
@@ -284,6 +351,9 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 	case config.ActionBlock:
 		res.Reason = "blocked by " + ruleLabel(rule)
 	case config.ActionCheck:
+		if res.Reason = e.TimezoneGateReason(cfg.Timezone); res.Reason != "" {
+			return res
+		}
 		targets := ips
 		if r.Via != "" {
 			// Every address leaves through the same proxy exit.
@@ -293,7 +363,7 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 			}
 		}
 		for _, ip := range targets {
-			tc := e.checkTarget(ctx, cfg, ip, r.Via, countries, check)
+			tc := e.checkTarget(ctx, cfg, ip, r.Via, r.LocalIP, countries, check)
 			res.Checks = append(res.Checks, tc)
 			if tc.Pass && ip.IsValid() {
 				res.Targets = append(res.Targets, ip)
@@ -309,6 +379,16 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 			shown = res.Checks[i]
 		}
 		res.Reason = shown.Reason
+		if res.Allow && e.TimezoneGate != nil {
+			current := e.Config().Timezone
+			reason := e.TimezoneGateReason(current)
+			if reason == "" && current.GateEnabled() && current != cfg.Timezone {
+				reason = "timezone settings changed during the check"
+			}
+			if reason != "" {
+				res.Allow, res.Targets, res.Reason = false, nil, reason
+			}
+		}
 		if r.Via == "" && len(res.Targets) > 0 && len(res.Targets) < len(ips) {
 			res.Reason += fmt.Sprintf(" (%d of %d addresses blocked)", len(ips)-len(res.Targets), len(ips))
 		}
@@ -323,30 +403,36 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 // InterfaceVerdict tells whether traffic matched by rule may leave through
 // iface for the given address family (4 or 6). The pf backend uses it to
 // decide, per interface, whether a rule's destinations are reachable.
-func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info) {
+func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info, probed bool) {
 	cfg := e.cfg.Load()
 	switch rule.Action {
 	case config.ActionAllow:
-		return true, "allowed by rule " + rule.Name, nil
+		return true, "allowed by rule " + rule.Name, nil, true
 	case config.ActionBlock:
-		return false, "blocked by rule " + rule.Name, nil
+		return false, "blocked by rule " + rule.Name, nil, true
 	}
 	var vis, src *egress.Info
 	var visErr, srcErr error
-	if rule.Check == config.CheckVisible || rule.Check == config.CheckBoth {
+	gated := e.TimezoneGate != nil && cfg.Timezone.GateEnabled()
+	needVisible := gated || rule.Check == config.CheckVisible || rule.Check == config.CheckBoth
+	needSource := rule.Check == config.CheckSource || rule.Check == config.CheckBoth
+	if needVisible {
 		var info egress.Info
 		if info, visErr = e.prober.Interface(ctx, iface, family); visErr == nil {
 			vis = &info
 		}
 	}
-	if rule.Check == config.CheckSource || rule.Check == config.CheckBoth {
+	if needSource {
 		var info egress.Info
 		if info, srcErr = e.prober.Source(ctx); srcErr == nil {
 			src = &info
 		}
 	}
-	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr)
-	return allow, reason, vis
+	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr, gated)
+	// A completed lookup can still produce a denied verdict. With the gate
+	// on, a fallback answer does not complete verification of this path.
+	probed = (!needVisible || vis != nil && (!gated || vis.Family == family)) && (!needSource || src != nil)
+	return allow, reason, vis, probed
 }
 
 // Record writes an event produced by a backend (e.g. a block seen on pflog)
@@ -459,13 +545,24 @@ func (e *Engine) match(cfg *config.Config, names []string, ips []netip.Addr, pro
 // checkTarget verifies the countries for one destination address; via is the
 // local proxy the connection goes through ("" for none), and then ip may be
 // unknown.
-func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, via string, countries []string, check string) TargetCheck {
+func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.Addr, via string, local netip.Addr, countries []string, check string) TargetCheck {
 	tc := TargetCheck{IP: ip}
 	var visErr, srcErr error
-	if check == config.CheckVisible || check == config.CheckBoth {
+	gated := e.TimezoneGate != nil && cfg.Timezone.GateEnabled()
+	if gated || check == config.CheckVisible || check == config.CheckBoth {
 		var info egress.Info
 		if via != "" {
 			info, visErr = e.prober.Proxy(ctx, via)
+		} else if gated && local.IsValid() {
+			var iface string
+			iface, visErr = egress.InterfaceForAddr(local)
+			if visErr == nil {
+				family := 4
+				if ip.Is6() {
+					family = 6
+				}
+				info, visErr = e.prober.Interface(ctx, iface, family)
+			}
 		} else {
 			info, visErr = e.prober.Visible(ctx, ip)
 		}
@@ -479,7 +576,17 @@ func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.A
 			tc.Source = &info
 		}
 	}
-	tc.Pass, tc.Reason = verdict(cfg, countries, check, tc.Visible, visErr, tc.Source, srcErr)
+	tc.Pass, tc.Reason = verdict(cfg, countries, check, tc.Visible, visErr, tc.Source, srcErr, gated)
+	family := 0 // a local proxy chooses its own address family
+	if via == "" {
+		family = 4
+		if ip.Is6() {
+			family = 6
+		}
+	}
+	if reason := e.TimezoneExitReason(cfg.Timezone, tc.Visible, family); reason != "" {
+		tc.Pass, tc.Reason = false, reason
+	}
 	if tc.Source == nil && check == config.CheckVisible {
 		if info, ok := e.prober.SourceCached(); ok {
 			tc.Source = &info // informational only
@@ -489,7 +596,7 @@ func (e *Engine) checkTarget(ctx context.Context, cfg *config.Config, ip netip.A
 }
 
 // verdict applies the country rules to already-probed egress information.
-func verdict(cfg *config.Config, countries []string, check string, vis *egress.Info, visErr error, src *egress.Info, srcErr error) (bool, string) {
+func verdict(cfg *config.Config, countries []string, check string, vis *egress.Info, visErr error, src *egress.Info, srcErr error, requireKnown bool) (bool, string) {
 	pass := true
 	var failed, passed []string
 	verify := func(kind string, info *egress.Info, err error) {
@@ -501,7 +608,7 @@ func verdict(cfg *config.Config, countries []string, check string, vis *egress.I
 			} else if info != nil {
 				why += fmt.Sprintf(" (%s via %s)", info.PublicIP, info.Interface)
 			}
-			if cfg.OnUnknownCountry == config.ActionAllow {
+			if !requireKnown && cfg.OnUnknownCountry == config.ActionAllow {
 				passed = append(passed, why+", allowed by on_unknown_country")
 				return
 			}

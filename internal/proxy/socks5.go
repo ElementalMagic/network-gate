@@ -44,13 +44,13 @@ func (h *session) serveSOCKS5() {
 		h.socksReply(socksRepNotAllowed, nil)
 		return
 	}
-	up, err := h.dial(d.Targets, port)
+	up, closeUp, err := h.dial(d, port)
 	if err != nil {
 		h.log.Debug("proxy: dial failed", "host", host, "port", port, "err", err)
 		h.socksReply(socksDialFailureCode(err), nil)
 		return
 	}
-	defer closeOnCancel(h.ctx, up)()
+	defer closeUp()
 	if err := h.socksReply(socksRepSucceeded, up.LocalAddr()); err != nil {
 		return
 	}

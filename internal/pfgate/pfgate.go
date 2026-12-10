@@ -29,6 +29,8 @@ import (
 
 const defaultAnchor = "com.apple/netgate"
 
+var errBackendStopped = errors.New("pf: backend is not running")
+
 type Options struct {
 	Engine *policy.Engine
 	Logger *slog.Logger // nil = slog.Default()
@@ -41,14 +43,36 @@ type Options struct {
 	Redirect Redirect
 }
 
-// Backend is the pf enforcement backend. It implements backend.Backend.
+type revokeKind uint8
+
+const (
+	revokeZone revokeKind = iota
+	revokePower
+	revokeRoute
+)
+
+type revokeRequest struct {
+	ctx    context.Context
+	kind   revokeKind
+	asleep bool
+	iface  string
+	family int
+	done   chan error
+}
+
 type Backend struct {
-	opts    Options
-	eng     *policy.Engine
-	log     *slog.Logger
-	anchor  string
-	reload  chan struct{}
-	running atomic.Bool
+	opts   Options
+	eng    *policy.Engine
+	log    *slog.Logger
+	anchor string
+	reload chan struct{}
+	urgent chan struct{}
+	zone   chan struct{}
+
+	priorityMu sync.Mutex
+	running    bool
+	pending    []revokeRequest
+	interrupt  context.CancelFunc
 
 	subscribe sync.Once
 	sink      atomic.Pointer[dnsSink] // the running session's DNS receiver
@@ -69,7 +93,7 @@ func New(o Options) *Backend {
 	if anchor == "" {
 		anchor = defaultAnchor
 	}
-	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1)}
+	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1), urgent: make(chan struct{}, 1), zone: make(chan struct{}, 1)}
 }
 
 func (b *Backend) Name() string { return "pf" }
@@ -82,6 +106,80 @@ func (b *Backend) Reload() {
 	}
 }
 
+// TimezoneGateChanged requests an immediate rewrite using current gate state.
+func (b *Backend) TimezoneGateChanged() {
+	select {
+	case b.zone <- struct{}{}:
+	default:
+	}
+}
+
+// PowerChange withdraws check permissions before starting wake recovery.
+func (b *Backend) PowerChange(ctx context.Context, asleep bool) error {
+	return b.revoke(revokeRequest{ctx: ctx, kind: revokePower, asleep: asleep})
+}
+
+// CloseTimezoneGate waits for the closed ruleset to be installed. The caller
+// keeps the gate closed until it has finished changing the system zone.
+func (b *Backend) CloseTimezoneGate(ctx context.Context) error {
+	return b.revoke(revokeRequest{ctx: ctx, kind: revokeZone})
+}
+
+// RouteChanged withdraws cached interface verdicts as well as permissions.
+func (b *Backend) RouteChanged(ctx context.Context, iface string, family int) error {
+	return b.revoke(revokeRequest{ctx: ctx, kind: revokeRoute, iface: iface, family: family})
+}
+
+func (b *Backend) revoke(r revokeRequest) error {
+	b.priorityMu.Lock()
+	if !b.running {
+		b.priorityMu.Unlock()
+		return errBackendStopped
+	}
+	r.done = make(chan error, 1)
+	b.pending = append(b.pending, r)
+	if b.interrupt != nil {
+		b.interrupt()
+	}
+	b.priorityMu.Unlock()
+	select {
+	case b.urgent <- struct{}{}:
+	default:
+	}
+	select {
+	case err := <-r.done:
+		return err
+	case <-r.ctx.Done():
+		return r.ctx.Err()
+	}
+}
+
+func (b *Backend) takeRevocations() []revokeRequest {
+	b.priorityMu.Lock()
+	defer b.priorityMu.Unlock()
+	pending := b.pending
+	b.pending = nil
+	return pending
+}
+
+// Normal pf work can be interrupted by a revocation. Keep pf mutations in
+// one goroutine so even a cancelled load cannot finish after a revoke.
+func (b *Backend) ordinary(ctx context.Context) (context.Context, func()) {
+	b.priorityMu.Lock()
+	defer b.priorityMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	if len(b.pending) != 0 {
+		cancel()
+	}
+	b.interrupt = cancel
+	return ctx, func() {
+		cancel()
+		b.priorityMu.Lock()
+		b.interrupt = nil
+		b.priorityMu.Unlock()
+	}
+}
+
 // Run enforces the rules until ctx is cancelled, then removes everything it
 // installed (anchor rules and tables, the pf enable reference).
 func (b *Backend) Run(ctx context.Context) error {
@@ -91,11 +189,28 @@ func (b *Backend) Run(ctx context.Context) error {
 	if err := validAnchor(b.anchor); err != nil {
 		return err
 	}
-	if !b.running.CompareAndSwap(false, true) {
+	return b.runSession(ctx, b.run)
+}
+
+func (b *Backend) runSession(ctx context.Context, run func(context.Context) error) error {
+	b.priorityMu.Lock()
+	if b.running {
+		b.priorityMu.Unlock()
 		return errors.New("pf: backend is already running")
 	}
-	defer b.running.Store(false)
-	err := b.run(ctx)
+	b.running = true
+	b.priorityMu.Unlock()
+	defer func() {
+		b.priorityMu.Lock()
+		defer b.priorityMu.Unlock()
+		b.running = false
+		for _, r := range b.pending {
+			r.done <- errBackendStopped
+		}
+		b.pending = nil
+	}()
+
+	err := run(ctx)
 	if err != nil {
 		b.update(func(st *status) { st.setErr(err, time.Now()) })
 	}

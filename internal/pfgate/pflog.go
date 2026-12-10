@@ -87,10 +87,11 @@ func parsePflog(b []byte) (pflogHdr, []byte, error) {
 // view is what the pflog reader needs to explain a block. The run loop
 // publishes a new one whenever the ruleset or the verdicts change.
 type view struct {
-	specs    []ruleSpec
-	refs     []ruleRef // by pf rule number in the anchor
-	verdicts map[vkey]verdict
-	infos    map[ifaceKey]*egress.Info
+	gateReason string
+	specs      []ruleSpec
+	refs       []ruleRef // by pf rule number in the anchor
+	verdicts   map[vkey]verdict
+	infos      map[ifaceKey]*egress.Info
 }
 
 // spec finds the netgate rule a block belongs to: by pf rule number, or by
@@ -147,7 +148,9 @@ func (v *view) blockEvent(h pflogHdr, p packet.Packet, names []string, now time.
 			country = "country unknown"
 		}
 		ev.Reason = fmt.Sprintf("pf: rule %s: interface %s (%s) not allowed", sp.Name, h.Ifname, country)
-		if vd, ok := v.verdicts[vkey{sp.id, k}]; ok && vd.Reason != "" {
+		if v.gateReason != "" {
+			ev.Reason = v.gateReason
+		} else if vd, ok := v.verdicts[vkey{sp.id, k}]; ok && vd.Reason != "" {
 			ev.Reason += ": " + vd.Reason
 		} else {
 			ev.Reason += ": not verified"

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"netgate/internal/backend"
+	"netgate/internal/checkconn"
 	"netgate/internal/policy"
 	"netgate/internal/procinfo"
 )
@@ -59,6 +60,7 @@ type Origin struct {
 
 type Server struct {
 	Decider Decider // required
+	Checks  *checkconn.Registry
 	// Lookup finds the origin of a connection from the peer address netgate
 	// sees. nil = procinfo.RedirectOrigin + procinfo.ByPID.
 	Lookup         func(client netip.AddrPort) (Origin, error)
@@ -162,6 +164,7 @@ func (s *Server) handle(ctx context.Context, c *net.TCPConn, self netip.AddrPort
 		return
 	}
 	flow := policy.Flow{Backend: "redirect", Proto: "tcp", Src: client, Dst: dst, Process: o.Process}
+	epoch := s.Checks.Epoch()
 	dctx, cancel := context.WithTimeout(ctx, decideTimeout)
 	v := s.Decider.DecideFlow(dctx, flow)
 	cancel()
@@ -171,11 +174,24 @@ func (s *Server) handle(ctx context.Context, c *net.TCPConn, self netip.AddrPort
 		reset(c)
 		return
 	}
-	up, err := s.dial(ctx, client.Addr(), dst)
+	var lease *checkconn.Lease
+	if v.Check {
+		ctx, lease, err = s.Checks.Begin(ctx, epoch, c)
+		if err != nil {
+			s.blocked.Add(1)
+			reset(c)
+			return
+		}
+		defer lease.Release()
+	}
+	up, err := s.dial(ctx, client.Addr(), dst, v.Control)
 	if err != nil {
 		s.failed.Add(1)
 		s.log().Debug("redirect: upstream dial failed", "dst", dst, "err", err)
 		reset(c)
+		return
+	}
+	if !lease.Attach(up) {
 		return
 	}
 	stop := context.AfterFunc(ctx, func() { up.Close() })
@@ -233,10 +249,21 @@ func (s *Server) lookup(client netip.AddrPort) (Origin, error) {
 // dial connects to dst from src (the address of the app's own socket, so the
 // connection leaves through the interface the app chose) and a source port
 // in the exempt range, trying further ports while they are taken.
-func (s *Server) dial(ctx context.Context, src netip.Addr, dst netip.AddrPort) (*net.TCPConn, error) {
+func (s *Server) dial(ctx context.Context, src netip.Addr, dst netip.AddrPort, checked func(netip.Addr, syscall.RawConn) error) (*net.TCPConn, error) {
 	lo, hi := s.ports()
 	n := uint32(hi-lo) + 1
 	control := bindControl(src)
+	if checked != nil {
+		reuse := control
+		control = func(network, address string, raw syscall.RawConn) error {
+			if reuse != nil {
+				if err := reuse(network, address, raw); err != nil {
+					return err
+				}
+			}
+			return checked(dst.Addr(), raw)
+		}
+	}
 	timeout := s.DialTimeout
 	if timeout <= 0 {
 		timeout = defaultDialTimeout

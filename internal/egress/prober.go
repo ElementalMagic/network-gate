@@ -46,6 +46,15 @@ var defaultProviders = []string{
 	"https://api64.ipify.org?format=json",
 }
 
+// ProbeProviders returns the configured IP echo URLs, or the built-in
+// defaults when none are configured.
+func ProbeProviders(configured []string) []string {
+	if len(configured) == 0 {
+		return slices.Clone(defaultProviders)
+	}
+	return slices.Clone(configured)
+}
+
 // defaultGeoServices are asked where the caller is when the echo service and
 // the offline database do not confirm the country of the Cloudflare
 // datacenter that answered (see PreferLocation). Each returns the caller's
@@ -137,10 +146,7 @@ func New(cfg Config, db geo.CountryDB) *Prober {
 	if cfg.WatchInterval <= 0 {
 		cfg.WatchInterval = defaultWatchInterval
 	}
-	if len(cfg.Providers) == 0 {
-		cfg.Providers = defaultProviders
-	}
-	cfg.Providers = slices.Clone(cfg.Providers)
+	cfg.Providers = ProbeProviders(cfg.Providers)
 	if cfg.GeoServices == nil {
 		cfg.GeoServices = defaultGeoServices
 	}
@@ -367,11 +373,19 @@ func (p *Prober) sourceInterface() (string, error) {
 	return iface, nil
 }
 
+type freshProbesKey struct{}
+
+// WithFreshProbes skips completed cache entries while still sharing probes
+// in flight. Invalidate first if even in-flight probes are too old.
+func WithFreshProbes(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshProbesKey{}, true)
+}
+
 // lookup returns the cached result for k or joins/starts a shared probe.
 // force skips the cache (but still shares an in-flight probe).
 func (p *Prober) lookup(ctx context.Context, k key, force bool) (Info, error) {
 	p.mu.Lock()
-	if !force {
+	if !force && ctx.Value(freshProbesKey{}) == nil {
 		if e, ok := p.cache[k]; ok && p.now().Before(e.expires) {
 			p.mu.Unlock()
 			return e.info, e.err
