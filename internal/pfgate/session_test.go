@@ -430,7 +430,7 @@ func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
 	s := newSession(b, hooks{pf: pf, interfaces: nw.list, settle: 10 * time.Millisecond, resolver: fakeResolver{}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- s.run(ctx) }()
+	go func() { done <- b.runSession(ctx, s.run) }()
 	defer func() { cancel(); <-done }()
 	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
 	blocked := func() bool { return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n") }
@@ -553,7 +553,7 @@ func startWakeSession(t *testing.T, eng *policy.Engine, pf pfControl, dev netIfa
 		resolver: fakeResolver{}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- s.run(ctx) }()
+	go func() { done <- b.runSession(ctx, s.run) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {

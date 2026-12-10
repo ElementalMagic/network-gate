@@ -190,14 +190,7 @@ func (s *session) run(parent context.Context) error {
 
 	for {
 		for _, r := range s.b.takeRevocations() {
-			switch {
-			case r.kind == revokePower:
-				r.done <- s.onPower(ctx, r.ctx, r.asleep)
-			case r.kind == revokeRoute && !s.asleep:
-				r.done <- s.onPower(ctx, r.ctx, false)
-			default:
-				r.done <- s.revokeRules(r.ctx)
-			}
+			r.done <- s.onRevocation(ctx, r)
 		}
 		select {
 		case <-ctx.Done():
@@ -452,6 +445,26 @@ func (s *session) cancelVerdicts() {
 	s.verdictBusy, s.verdictAgain, s.verdictCancel = false, false, nil
 }
 
+func (s *session) onRevocation(ctx context.Context, r revokeRequest) error {
+	if ctx.Err() != nil {
+		return errBackendStopped
+	}
+	deadline, cancel := context.WithCancel(r.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	switch {
+	case r.kind == revokePower:
+		return s.onPower(ctx, deadline, r.asleep)
+	case r.kind == revokeRoute && !s.asleep:
+		return s.onPower(ctx, deadline, false)
+	default:
+		return s.revokeRules(deadline)
+	}
+}
+
 func (s *session) onPower(ctx, deadline context.Context, asleep bool) error {
 	s.asleep, s.wakePending = true, !asleep
 	s.retryUntil = time.Time{}
@@ -469,18 +482,28 @@ func (s *session) revokeRules(ctx context.Context) error {
 	var lastErr error
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-		_, lastErr = s.applyRules(attempt, true)
+		_, err := s.applyRules(attempt, true)
 		cancel()
-		if lastErr == nil {
+		if err == nil {
+			if lastErr != nil {
+				s.log.Info("pf: revocation succeeded after retry")
+			}
 			return nil
 		}
-		s.logErr(lastErr)
+		if lastErr == nil {
+			s.log.Warn("pf: revocation failed, retrying", "err", err)
+		}
+		lastErr = err
 		select {
 		case <-ctx.Done():
 		case <-time.After(40 * time.Millisecond):
 		}
 	}
-	return errors.Join(lastErr, ctx.Err())
+	err := errors.Join(lastErr, ctx.Err())
+	if lastErr != nil {
+		s.logErr(fmt.Errorf("revocation failed: %w", err))
+	}
+	return err
 }
 
 func (s *session) resume(ctx context.Context) {

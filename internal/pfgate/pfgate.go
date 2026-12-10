@@ -29,6 +29,8 @@ import (
 
 const defaultAnchor = "com.apple/netgate"
 
+var errBackendStopped = errors.New("pf: backend is not running")
+
 type Options struct {
 	Engine *policy.Engine
 	Logger *slog.Logger // nil = slog.Default()
@@ -57,16 +59,16 @@ type revokeRequest struct {
 }
 
 type Backend struct {
-	opts    Options
-	eng     *policy.Engine
-	log     *slog.Logger
-	anchor  string
-	reload  chan struct{}
-	urgent  chan struct{}
-	zone    chan struct{}
-	running atomic.Bool
+	opts   Options
+	eng    *policy.Engine
+	log    *slog.Logger
+	anchor string
+	reload chan struct{}
+	urgent chan struct{}
+	zone   chan struct{}
 
 	priorityMu sync.Mutex
+	running    bool
 	pending    []revokeRequest
 	interrupt  context.CancelFunc
 
@@ -127,8 +129,12 @@ func (b *Backend) RouteChanged(ctx context.Context) error {
 }
 
 func (b *Backend) revoke(r revokeRequest) error {
-	r.done = make(chan error, 1)
 	b.priorityMu.Lock()
+	if !b.running {
+		b.priorityMu.Unlock()
+		return errBackendStopped
+	}
+	r.done = make(chan error, 1)
 	b.pending = append(b.pending, r)
 	if b.interrupt != nil {
 		b.interrupt()
@@ -181,11 +187,28 @@ func (b *Backend) Run(ctx context.Context) error {
 	if err := validAnchor(b.anchor); err != nil {
 		return err
 	}
-	if !b.running.CompareAndSwap(false, true) {
+	return b.runSession(ctx, b.run)
+}
+
+func (b *Backend) runSession(ctx context.Context, run func(context.Context) error) error {
+	b.priorityMu.Lock()
+	if b.running {
+		b.priorityMu.Unlock()
 		return errors.New("pf: backend is already running")
 	}
-	defer b.running.Store(false)
-	err := b.run(ctx)
+	b.running = true
+	b.priorityMu.Unlock()
+	defer func() {
+		b.priorityMu.Lock()
+		defer b.priorityMu.Unlock()
+		b.running = false
+		for _, r := range b.pending {
+			r.done <- errBackendStopped
+		}
+		b.pending = nil
+	}()
+
+	err := run(ctx)
 	if err != nil {
 		b.update(func(st *status) { st.setErr(err, time.Now()) })
 	}
