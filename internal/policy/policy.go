@@ -323,7 +323,7 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 // InterfaceVerdict tells whether traffic matched by rule may leave through
 // iface for the given address family (4 or 6). The pf backend uses it to
 // decide, per interface, whether a rule's destinations are reachable.
-func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info) {
+func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int, requireKnown bool) (allow bool, reason string, visible *egress.Info) {
 	cfg := e.cfg.Load()
 	switch rule.Action {
 	case config.ActionAllow:
@@ -344,6 +344,11 @@ func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface 
 		if info, srcErr = e.prober.Source(ctx); srcErr == nil {
 			src = &info
 		}
+	}
+	if requireKnown && cfg.OnUnknownCountry == config.ActionAllow {
+		strict := *cfg
+		strict.OnUnknownCountry = config.ActionBlock
+		cfg = &strict
 	}
 	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr)
 	return allow, reason, vis

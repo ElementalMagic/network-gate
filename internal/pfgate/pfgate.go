@@ -42,12 +42,18 @@ type Options struct {
 }
 
 // Backend is the pf enforcement backend. It implements backend.Backend.
+type powerUpdate struct {
+	asleep bool
+	done   chan error
+}
+
 type Backend struct {
 	opts    Options
 	eng     *policy.Engine
 	log     *slog.Logger
 	anchor  string
 	reload  chan struct{}
+	power   chan powerUpdate
 	running atomic.Bool
 
 	subscribe sync.Once
@@ -69,7 +75,7 @@ func New(o Options) *Backend {
 	if anchor == "" {
 		anchor = defaultAnchor
 	}
-	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1)}
+	return &Backend{opts: o, eng: o.Engine, log: log, anchor: anchor, reload: make(chan struct{}, 1), power: make(chan powerUpdate, 1)}
 }
 
 func (b *Backend) Name() string { return "pf" }
@@ -79,6 +85,22 @@ func (b *Backend) Reload() {
 	select {
 	case b.reload <- struct{}{}:
 	default:
+	}
+}
+
+// PowerChange waits for the session to withdraw its check permissions.
+func (b *Backend) PowerChange(ctx context.Context, asleep bool) error {
+	update := powerUpdate{asleep: asleep, done: make(chan error, 1)}
+	select {
+	case b.power <- update:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-update.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

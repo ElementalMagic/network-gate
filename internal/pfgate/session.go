@@ -22,6 +22,7 @@ import (
 
 const (
 	watchInterval    = 2 * time.Second  // interface polling
+	wakeRetry        = 5 * time.Second  // fresh checks while recovering from sleep
 	verdictInterval  = time.Minute      // periodic re-verification
 	settleDelay      = 3 * time.Second  // after a network change, before re-probing
 	verdictTimeout   = time.Minute      // one round of interface verdicts
@@ -91,30 +92,33 @@ type session struct {
 	wg   sync.WaitGroup
 
 	// Owned by the run loop.
-	cfg          *config.Config
-	cgen         int
-	specs        []ruleSpec
-	apps         appPlan      // rules limited to apps, enforced through the relay
-	self         []netip.Addr // this machine's addresses (never redirected)
-	learned      map[string]map[netip.Addr]time.Time
-	cands        map[ifaceKey]string
-	verdicts     map[vkey]verdict
-	ruleset      string
-	loaded       bool
-	rulesStale   bool                // the last ruleset load failed
-	tables       map[string][]string // table contents as last applied
-	counts       map[string]int
-	created      map[string]bool // tables that may exist in pf
-	touched      bool            // pf was changed: flush on exit
-	tokens       []string        // pf enable references to release on exit
-	verdictDone  chan verdictResult
-	verdictBusy  bool
-	verdictAgain bool
-	resolveDone  chan struct{}
-	resolveBusy  bool
-	resolveAgain bool
-	resolveTick  *time.Ticker
-	settleTimer  *time.Timer
+	cfg           *config.Config
+	cgen          int
+	specs         []ruleSpec
+	apps          appPlan      // rules limited to apps, enforced through the relay
+	self          []netip.Addr // this machine's addresses (never redirected)
+	learned       map[string]map[netip.Addr]time.Time
+	cands         map[ifaceKey]string
+	verdicts      map[vkey]verdict
+	ruleset       string
+	loaded        bool
+	rulesStale    bool                // the last ruleset load failed
+	tables        map[string][]string // table contents as last applied
+	counts        map[string]int
+	created       map[string]bool // tables that may exist in pf
+	touched       bool            // pf was changed: flush on exit
+	tokens        []string        // pf enable references to release on exit
+	verdictDone   chan verdictResult
+	verdictCancel context.CancelFunc
+	asleep        bool
+	recovering    bool
+	verdictBusy   bool
+	verdictAgain  bool
+	resolveDone   chan struct{}
+	resolveBusy   bool
+	resolveAgain  bool
+	resolveTick   *time.Ticker
+	settleTimer   *time.Timer
 }
 
 func newSession(b *Backend, h hooks) *session {
@@ -180,6 +184,8 @@ func (s *session) run(parent context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case update := <-s.b.power:
+			update.done <- s.onPower(ctx, update.asleep)
 		case <-s.b.reload:
 			s.onConfig(ctx)
 		case <-watch.C:
@@ -399,7 +405,27 @@ func (s *session) candNames() []string {
 	return out
 }
 
+func (s *session) onPower(ctx context.Context, asleep bool) error {
+	s.asleep, s.recovering = asleep, !asleep
+	s.cgen++ // discard verdicts calculated before this transition
+	clear(s.verdicts)
+	s.settleTimer.Stop()
+	if s.verdictCancel != nil {
+		s.verdictCancel()
+	}
+	err := s.apply(ctx, false)
+	if !asleep {
+		s.scanInterfaces()
+		s.startVerdicts(ctx)
+	}
+	s.logErr(err)
+	return err
+}
+
 func (s *session) startVerdicts(ctx context.Context) {
+	if s.asleep {
+		return
+	}
 	if s.verdictBusy {
 		s.verdictAgain = true
 		return
@@ -410,13 +436,22 @@ func (s *session) startVerdicts(ctx context.Context) {
 			checks = append(checks, sp)
 		}
 	}
-	if len(checks) == 0 || len(s.cands) == 0 {
+	if len(checks) == 0 {
+		return
+	}
+	if len(s.cands) == 0 {
+		if s.recovering {
+			s.settleTimer.Reset(s.h.settle)
+		}
 		return
 	}
 	s.verdictBusy = true
-	cgen, cands, eng := s.cgen, maps.Clone(s.cands), s.eng
+	cgen, cands, eng, recovering := s.cgen, maps.Clone(s.cands), s.eng, s.recovering
+	probeCtx, cancel := context.WithCancel(ctx)
+	s.verdictCancel = cancel
 	s.spawn(func() {
-		r := verdictResult{cgen: cgen, verdicts: computeVerdicts(ctx, eng, checks, cands)}
+		defer cancel()
+		r := verdictResult{cgen: cgen, verdicts: computeVerdicts(probeCtx, eng, checks, cands, recovering)}
 		select {
 		case s.verdictDone <- r:
 		case <-ctx.Done():
@@ -426,7 +461,10 @@ func (s *session) startVerdicts(ctx context.Context) {
 
 // computeVerdicts asks the engine about every (check rule, interface,
 // family). The egress prober caches and de-duplicates the probes.
-func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, cands map[ifaceKey]string) map[vkey]verdict {
+func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, cands map[ifaceKey]string, recovering bool) map[vkey]verdict {
+	if recovering {
+		ctx = egress.WithFreshProbes(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, verdictTimeout)
 	defer cancel()
 	var mu sync.Mutex
@@ -437,7 +475,7 @@ func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				allow, reason, info := eng.InterfaceVerdict(ctx, sp.rule, k.Name, k.Family)
+				allow, reason, info := eng.InterfaceVerdict(ctx, sp.rule, k.Name, k.Family, recovering)
 				mu.Lock()
 				out[vkey{sp.id, k}] = verdict{Allow: allow, Reason: reason, Info: info, Sig: sig}
 				mu.Unlock()
@@ -449,7 +487,7 @@ func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, 
 }
 
 func (s *session) onVerdicts(ctx context.Context, r verdictResult) {
-	s.verdictBusy = false
+	s.verdictBusy, s.verdictCancel = false, nil
 	if r.cgen == s.cgen {
 		for k, v := range r.verdicts {
 			if s.cands[k.Iface] == v.Sig { // the interface did not change meanwhile
@@ -458,6 +496,12 @@ func (s *session) onVerdicts(ctx context.Context, r verdictResult) {
 		}
 		s.pruneVerdicts()
 		s.logErr(s.apply(ctx, false))
+		if s.recovering {
+			s.recovering = s.needsWakeRetry()
+			if s.recovering {
+				s.settleTimer.Reset(s.h.settle)
+			}
+		}
 	} else {
 		s.verdictAgain = true
 	}
@@ -465,6 +509,16 @@ func (s *session) onVerdicts(ctx context.Context, r verdictResult) {
 		s.verdictAgain = false
 		s.startVerdicts(ctx)
 	}
+}
+
+func (s *session) needsWakeRetry() bool {
+	allowed := s.allowed()
+	for i, sp := range s.specs {
+		if sp.Action == config.ActionCheck && len(allowed[i][0]) == 0 && len(allowed[i][1]) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneVerdicts drops verdicts of rules that changed and of interfaces that

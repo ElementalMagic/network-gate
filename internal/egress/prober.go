@@ -367,11 +367,19 @@ func (p *Prober) sourceInterface() (string, error) {
 	return iface, nil
 }
 
+type freshProbesKey struct{}
+
+// WithFreshProbes skips completed cache entries while still sharing probes
+// in flight. Invalidate first if even in-flight probes are too old.
+func WithFreshProbes(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshProbesKey{}, true)
+}
+
 // lookup returns the cached result for k or joins/starts a shared probe.
 // force skips the cache (but still shares an in-flight probe).
 func (p *Prober) lookup(ctx context.Context, k key, force bool) (Info, error) {
 	p.mu.Lock()
-	if !force {
+	if !force && ctx.Value(freshProbesKey{}) == nil {
 		if e, ok := p.cache[k]; ok && p.now().Before(e.expires) {
 			p.mu.Unlock()
 			return e.info, e.err

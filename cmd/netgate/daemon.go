@@ -16,6 +16,8 @@ import (
 
 	"netgate/internal/backend"
 	"netgate/internal/config"
+	"netgate/internal/egress"
+	"netgate/internal/power"
 	"netgate/internal/procinfo"
 	"netgate/internal/proxy"
 	"netgate/internal/service"
@@ -76,6 +78,7 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		return out
 	}
 
+	a.powerChanged = make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	for _, b := range backends {
 		wg.Add(1)
@@ -95,8 +98,9 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		warmer.Kick()
 	})
 	a.engine.OnPauseChange(reloadFirewall)
-	wg.Add(1)
-	go func() { defer wg.Done(); a.watchDefaultRoute(ctx) }()
+	wg.Go(func() { a.watchSource(ctx) })
+	wg.Go(func() { a.watchDefaultRoute(ctx) })
+	wg.Go(func() { power.Run(ctx, a.log, func(event power.Event) { a.onPower(ctx, event) }) })
 
 	if a.cfg.UI.Listen != "off" {
 		if err := a.startUI(ctx, statuses, &wg); err != nil {
@@ -231,15 +235,33 @@ func (a *app) watchConfig(ctx context.Context, path string, onReload func()) {
 	}
 }
 
-// watchDefaultRoute logs the real and default-route countries at startup and
-// whenever they change (e.g. a VPN connects or drops).
-func (a *app) watchDefaultRoute(ctx context.Context) {
-	z := newZoneController()
-	defer z.observe(a, config.TimezoneConfig{}, "")
-	var lastSrc, lastVis string
+func (a *app) onPower(ctx context.Context, event power.Event) {
+	a.prober.Invalidate()
+	a.powerState.Store(&event)
+	asleep := event == power.Sleep
+	if !asleep {
+		a.log.Info("power: wake detected", "dark", event == power.DarkWake)
+	}
+	if a.powerFirewall != nil {
+		pfCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := a.powerFirewall(pfCtx, asleep); err != nil && ctx.Err() == nil {
+			a.log.Warn("power: could not confirm pf check rules are closed", "err", err)
+		}
+	}
+	select {
+	case a.powerChanged <- struct{}{}:
+	default:
+	}
+}
+
+const routeProbeInterval = 15 * time.Second
+
+func (a *app) watchSource(ctx context.Context) {
+	var lastSrc string
 	for {
 		if src, err := a.prober.Source(ctx); err != nil {
-			if lastSrc != "error" {
+			if lastSrc != "error" && ctx.Err() == nil {
 				a.log.Warn("source (real location) unknown", "err", err)
 			}
 			lastSrc = "error"
@@ -247,28 +269,91 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 			a.log.Info("source (real location)", "country", orUnknown(src.Country), "ip", src.PublicIP, "iface", src.Interface)
 			lastSrc = k
 		}
-		vis, err := a.prober.Visible(ctx, defaultRouteProbes[0])
-		ip := ""
-		if err == nil && vis.PublicIP.IsValid() {
-			ip = vis.PublicIP.String()
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		z.observe(a, a.engine.Config().Timezone, ip)
-		if err != nil {
-			if lastVis != "error" {
-				a.log.Warn("visible country via default route unknown", "err", err)
-			}
-			lastVis = "error"
-		} else if k := vis.Interface + vis.Country + vis.PublicIP.String(); k != lastVis {
-			a.log.Info("visible to servers via default route", "country", orUnknown(vis.Country), "ip", vis.PublicIP, "iface", vis.Interface)
-			lastVis = k
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(15 * time.Second):
+		case <-time.After(routeProbeInterval):
+		}
+	}
+}
+
+// watchDefaultRoute logs changes to the main route and updates the system
+// timezone. A power transition cancels old work, even if a probe is blocked.
+func (a *app) watchDefaultRoute(ctx context.Context) {
+	z := newZoneController()
+	defer z.observe(a, config.TimezoneConfig{}, "")
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	type result struct {
+		info egress.Info
+		err  error
+	}
+	var done <-chan result
+	var cancelProbe context.CancelFunc = func() {}
+	defer func() { cancelProbe() }()
+	var probingPower *power.Event
+	var recovering bool
+	var lastVis string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.powerChanged:
+			cancelProbe()
+			done = nil
+			event := a.powerState.Load()
+			if event != nil && *event == power.Sleep {
+				timer.Stop()
+				continue
+			}
+			recovering = true
+			z.observe(a, a.engine.Config().Timezone, "")
+			timer.Reset(0)
+		case <-timer.C:
+			probingPower = a.powerState.Load()
+			if probingPower != nil && *probingPower == power.Sleep {
+				continue
+			}
+			cfg := a.engine.Config().Timezone
+			probeCtx, cancel := context.WithCancel(ctx)
+			cancelProbe = cancel
+			if recovering || cfg.Mode == "apply" || cfg.Mode == "preview" {
+				probeCtx = egress.WithFreshProbes(probeCtx)
+			}
+			out := make(chan result, 1)
+			done = out
+			go func() {
+				info, err := a.prober.Visible(probeCtx, defaultRouteProbes[0])
+				out <- result{info, err}
+			}()
+		case r := <-done:
+			cancelProbe()
+			done = nil
+			if ctx.Err() != nil || probingPower != a.powerState.Load() {
+				continue
+			}
+			ip := ""
+			vis, err := r.info, r.err
+			if err == nil && vis.PublicIP.IsValid() {
+				ip = vis.PublicIP.String()
+			}
+			z.observe(a, a.engine.Config().Timezone, ip)
+			if err != nil {
+				if lastVis != "error" {
+					a.log.Warn("visible country via default route unknown", "err", err)
+				}
+				lastVis = "error"
+			} else if k := vis.Interface + vis.Country + vis.PublicIP.String(); k != lastVis {
+				a.log.Info("visible to servers via default route", "country", orUnknown(vis.Country), "ip", vis.PublicIP, "iface", vis.Interface)
+				lastVis = k
+			}
+			delay := routeProbeInterval
+			if recovering && ip == "" {
+				delay = 3 * time.Second
+			} else {
+				recovering = false
+			}
+			timer.Reset(delay)
 		}
 	}
 }

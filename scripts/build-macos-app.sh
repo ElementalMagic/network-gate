@@ -13,8 +13,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-GOOS=darwin GOARCH=arm64 go build -trimpath -o "$TMP/netgate-arm64" ./cmd/netgate
-GOOS=darwin GOARCH=amd64 go build -trimpath -o "$TMP/netgate-amd64" ./cmd/netgate
+CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -o "$TMP/netgate-arm64" ./cmd/netgate
+CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -trimpath -o "$TMP/netgate-amd64" ./cmd/netgate
 lipo -create -output "$APP/Contents/MacOS/netgate" "$TMP/netgate-arm64" "$TMP/netgate-amd64"
 
 go run ./scripts/icon "$TMP/icon.png"

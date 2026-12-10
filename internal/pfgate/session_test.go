@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"netgate/internal/config"
 	"netgate/internal/egress"
 	"netgate/internal/policy"
 )
@@ -411,5 +412,57 @@ func TestSessionAppRedirect(t *testing.T) {
 	waitFor(t, "redirect removed", func() bool { return !strings.Contains(pf.rules(), "rdr on") })
 	if sk := b.Status().Detail["skipped_rules"].([]string); !slices.Equal(sk, []string{"terminal"}) {
 		t.Errorf("skipped = %v", sk)
+	}
+}
+
+func TestSessionReverifiesSameInterfaceAfterWake(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.OnUnknownCountry = config.ActionAllow
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	b := New(Options{Engine: eng, Logger: discard})
+	nw := &fakeNet{}
+	nw.set(netIface{Name: "utun16", Index: 33, Flags: net.FlagUp | net.FlagPointToPoint,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.18.0.1")}})
+	pf := &fakePF{tables: map[string][]string{}}
+	s := newSession(b, hooks{pf: pf, interfaces: nw.list, settle: 10 * time.Millisecond, resolver: fakeResolver{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	defer func() { cancel(); <-done }()
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	blocked := func() bool { return strings.Contains(pf.rules(), "block drop out log quick inet to <ng_r0>\n") }
+
+	waitFor(t, "verified tunnel", allowed)
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked() {
+		t.Fatal("sleep acknowledged with permissions still installed")
+	}
+	prober.set("utun16", "")
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked() || allowed() {
+		t.Fatal("the old verdict survived wake")
+	}
+
+	prober.set("utun16", "NL")
+	time.Sleep(30 * time.Millisecond) // let a retry finish on the wrong exit
+	if !blocked() || allowed() {
+		t.Fatal("the wrong exit reopened the check rule")
+	}
+	prober.set("utun16", "DE")
+	waitFor(t, "re-verified tunnel with unchanged interface", allowed)
+
+	// A wake without an earlier sleep callback must also flush permissions.
+	prober.set("utun16", "")
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked() {
+		t.Fatal("wake without sleep notification retained an old verdict")
 	}
 }

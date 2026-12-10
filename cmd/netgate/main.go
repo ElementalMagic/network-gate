@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"netgate/internal/config"
@@ -28,6 +29,7 @@ import (
 	"netgate/internal/geo"
 	"netgate/internal/localproxy"
 	"netgate/internal/policy"
+	"netgate/internal/power"
 	"netgate/internal/service"
 	"netgate/internal/sysproxy"
 )
@@ -106,6 +108,10 @@ type app struct {
 	prober *egress.Prober
 	events *eventlog.Writer
 	engine *policy.Engine
+
+	powerState    atomic.Pointer[power.Event]
+	powerChanged  chan struct{}
+	powerFirewall func(context.Context, bool) error
 }
 
 // openServiceLog appends to path, starting over once it exceeds 20 MB.
