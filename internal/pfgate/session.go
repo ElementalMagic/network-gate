@@ -330,7 +330,11 @@ func (s *session) redirectRules() *redirectRules {
 
 func (s *session) onConfig(ctx context.Context) {
 	s.log.Info("pf: configuration changed, resyncing")
+	hadGate := s.cfg.Timezone.GateEnabled()
 	s.loadConfig()
+	if hadGate && !s.cfg.Timezone.GateEnabled() {
+		s.asleep, s.wakePending, s.retryUntil = false, false, time.Time{}
+	}
 	s.pruneVerdicts()
 	s.logErr(s.apply(ctx, true))
 	s.resolveTick.Reset(s.resolveInterval())

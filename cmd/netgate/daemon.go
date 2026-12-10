@@ -271,20 +271,30 @@ func (a *app) watchConfig(ctx context.Context, path string, onReload func()) {
 const powerCloseBudget = 2 * time.Second
 
 func (a *app) onPower(ctx context.Context, event power.Event) {
-	pfCtx, cancel := context.WithTimeout(ctx, powerCloseBudget)
-	defer cancel()
-	a.checks.PowerChange(true)
-	a.powerState.Store(&event)
-	a.prober.Invalidate()
 	asleep := event == power.Sleep
-	if a.powerFirewall != nil {
-		err := a.powerFirewall(pfCtx, asleep)
-		if err != nil && ctx.Err() == nil {
-			a.log.Warn("power: could not confirm pf check rules are closed", "err", err)
+	if a.engine.Config().Timezone.GateEnabled() {
+		// Invalidate the previous confirmation before revoking sockets. A wake
+		// becomes visible to the probe loop only after the pf close attempt.
+		closing := power.Sleep
+		a.powerState.Store(&closing)
+		a.checks.Revoke()
+		a.prober.Invalidate()
+		if a.powerFirewall != nil {
+			pfCtx, cancel := context.WithTimeout(ctx, powerCloseBudget)
+			err := a.powerFirewall(pfCtx, asleep)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				a.log.Warn("power: could not confirm pf check rules are closed", "err", err)
+			}
 		}
+	} else if asleep {
+		a.powerState.Store(&event)
+		return
+	} else {
+		a.prober.Invalidate()
 	}
+	a.powerState.Store(&event)
 	if !asleep {
-		a.checks.PowerChange(false)
 		a.log.Info("power: wake detected", "dark", event == power.DarkWake)
 	}
 	a.kickRouteProbe()

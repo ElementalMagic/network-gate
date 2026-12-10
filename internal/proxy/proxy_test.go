@@ -726,7 +726,7 @@ func TestProxyRevokesCheckTunnels(t *testing.T) {
 	}
 	_, protected := open("protected.test")
 	ordinary, br := open("ordinary.test")
-	checks.PowerChange(true)
+	checks.Revoke()
 	if _, err := protected.ReadByte(); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("checked tunnel still open: %v", err)
 	}
@@ -753,8 +753,7 @@ func TestProxyRejectsDecisionRevokedBeforeDial(t *testing.T) {
 		close(finish)
 		t.Fatal("decision did not start")
 	}
-	checks.PowerChange(true)
-	checks.PowerChange(false)
+	checks.Revoke()
 	close(finish)
 	expectRead(t, c, "HTTP/1.1 502 Bad Gateway")
 }

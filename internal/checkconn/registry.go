@@ -9,11 +9,10 @@ import (
 )
 
 type Registry struct {
-	Reason   func() string
-	mu       sync.Mutex
-	epoch    uint64
-	sleeping bool
-	active   map[*Lease]struct{}
+	Reason func() string
+	mu     sync.Mutex
+	epoch  uint64
+	active map[*Lease]struct{}
 }
 
 type Lease struct {
@@ -33,20 +32,13 @@ func (r *Registry) Epoch() uint64 {
 }
 
 // Revoke cancels dials and closes both sides of established connections.
-func (r *Registry) Revoke() { r.revoke(nil) }
-
-func (r *Registry) PowerChange(asleep bool) { r.revoke(&asleep) }
-
-func (r *Registry) revoke(asleep *bool) {
+func (r *Registry) Revoke() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.epoch++
-	if asleep != nil {
-		r.sleeping = *asleep
-	}
 	for lease := range r.active {
 		lease.cancel()
 		abort(lease.client)
@@ -65,7 +57,7 @@ func (r *Registry) Begin(ctx context.Context, epoch uint64, client io.Closer) (c
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.sleeping || epoch != r.epoch || ctx.Err() != nil {
+	if epoch != r.epoch || ctx.Err() != nil {
 		return ctx, nil, errors.New("check permissions were revoked")
 	}
 	if r.Reason != nil {

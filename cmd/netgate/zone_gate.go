@@ -93,9 +93,13 @@ func (g *zoneGate) reason(cfg config.TimezoneConfig) string {
 	if *status != "" {
 		return *status
 	}
+	epoch := g.power.Load()
+	if epoch != nil && *epoch == power.Sleep {
+		return waitingForVPN
+	}
 	path := g.snapshot()
 	route := g.route.Load()
-	if route == nil || route.config != cfg || route.power != g.power.Load() || route.path != path {
+	if route == nil || route.config != cfg || route.power != epoch || route.path != path {
 		return waitingForVPN
 	}
 	if zone, err := g.read(); g.repairing.Load() || err != nil || zone != cfg.Zone {

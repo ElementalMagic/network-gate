@@ -787,3 +787,24 @@ func TestWakeRetriesFailedIPv4WhileIPv6IsAllowed(t *testing.T) {
 		t.Fatalf("IPv4 calls = %d, IPv6 calls = %d; only failed IPv4 should retry", n4, n6)
 	}
 }
+
+func TestSleepGateDisabledByReloadResumesFirewallVerdicts(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "initial verdict", allowed)
+	if err := b.PowerChange(ctx, true); err != nil || allowed() {
+		t.Fatalf("sleep revocation: error %v, open = %v", err, allowed())
+	}
+
+	eng.Update(testConfig(t))
+	b.Reload()
+	// The daemon will not send PowerChange to pf for this configuration.
+	waitFor(t, "plain check verdict after disabling the gate", allowed)
+}
