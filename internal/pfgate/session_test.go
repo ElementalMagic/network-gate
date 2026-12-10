@@ -711,12 +711,12 @@ func TestGateOffEndsFastRecoveryAfterFirstVerdictRound(t *testing.T) {
 	eng := policy.New(cfg, &fakeProber{}, nil, nil, discard)
 	b := New(Options{Engine: eng, Logger: discard})
 	s := newSession(b, hooks{pf: &fakePF{tables: map[string][]string{}}})
-	s.cfg, s.recovering, s.verdictBusy = cfg, true, true
+	s.cfg, s.retryUntil, s.verdictBusy = cfg, time.Now().Add(wakeRetryWindow), true
 	s.settleTimer = time.NewTimer(time.Hour)
 	defer s.settleTimer.Stop()
 	s.settleTimer.Stop()
 	s.onVerdicts(context.Background(), verdictResult{cgen: s.cgen, done: true})
-	if s.recovering {
+	if !s.retryUntil.IsZero() {
 		t.Fatal("gate off: continued fast recovery despite a complete verdict round")
 	}
 }
@@ -734,5 +734,56 @@ func TestRouteChangeDiscardsPreviouslyAllowedInterfaceVerdicts(t *testing.T) {
 	prober.set("utun16", "NL")
 	if err := b.RouteChanged(ctx); err != nil || allowed() {
 		t.Fatalf("changed default route retained prior permissions: error %v, open = %v", err, allowed())
+	}
+}
+
+type retryFamilyProber struct {
+	*fakeProber
+	woke   atomic.Bool
+	calls4 atomic.Int32
+	calls6 atomic.Int32
+}
+
+func (p *retryFamilyProber) Interface(ctx context.Context, iface string, family int) (egress.Info, error) {
+	if p.woke.Load() {
+		if family == 6 {
+			p.calls6.Add(1)
+		} else if p.calls4.Add(1) == 1 {
+			return egress.Info{}, errors.New("IPv4 tunnel is still settling")
+		}
+	}
+	info, err := p.fakeProber.Interface(ctx, iface, family)
+	if family == 6 {
+		info.PublicIP = netip.MustParseAddr("2001:db8::200")
+	}
+	return info, err
+}
+
+func TestWakeRetriesFailedIPv4WhileIPv6IsAllowed(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{
+		Mode: "apply", Gate: true, ExitIP: "192.0.2.200, 2001:db8::200", Zone: "Europe/Berlin",
+	}
+	prober := &retryFamilyProber{fakeProber: &fakeProber{}}
+	prober.set("utun16", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return "" }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, ctx := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}})
+	allowed4 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	allowed6 := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet6 to <ng_r0>") }
+	waitFor(t, "initial verdicts", func() bool { return allowed4() && allowed6() })
+	if err := b.PowerChange(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	prober.woke.Store(true)
+	if err := b.PowerChange(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "IPv6 after wake", allowed6)
+	waitFor(t, "fast IPv4 retry after wake", allowed4)
+	if n4, n6 := prober.calls4.Load(), prober.calls6.Load(); n4 != 2 || n6 != 1 {
+		t.Fatalf("IPv4 calls = %d, IPv6 calls = %d; only failed IPv4 should retry", n4, n6)
 	}
 }

@@ -403,31 +403,35 @@ func (e *Engine) Evaluate(ctx context.Context, r Request) (res Result) {
 // InterfaceVerdict tells whether traffic matched by rule may leave through
 // iface for the given address family (4 or 6). The pf backend uses it to
 // decide, per interface, whether a rule's destinations are reachable.
-func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info) {
+func (e *Engine) InterfaceVerdict(ctx context.Context, rule *config.Rule, iface string, family int) (allow bool, reason string, visible *egress.Info, probed bool) {
 	cfg := e.cfg.Load()
 	switch rule.Action {
 	case config.ActionAllow:
-		return true, "allowed by rule " + rule.Name, nil
+		return true, "allowed by rule " + rule.Name, nil, true
 	case config.ActionBlock:
-		return false, "blocked by rule " + rule.Name, nil
+		return false, "blocked by rule " + rule.Name, nil, true
 	}
 	var vis, src *egress.Info
 	var visErr, srcErr error
 	gated := e.TimezoneGate != nil && cfg.Timezone.GateEnabled()
-	if gated || rule.Check == config.CheckVisible || rule.Check == config.CheckBoth {
+	needVisible := gated || rule.Check == config.CheckVisible || rule.Check == config.CheckBoth
+	needSource := rule.Check == config.CheckSource || rule.Check == config.CheckBoth
+	if needVisible {
 		var info egress.Info
 		if info, visErr = e.prober.Interface(ctx, iface, family); visErr == nil {
 			vis = &info
 		}
 	}
-	if rule.Check == config.CheckSource || rule.Check == config.CheckBoth {
+	if needSource {
 		var info egress.Info
 		if info, srcErr = e.prober.Source(ctx); srcErr == nil {
 			src = &info
 		}
 	}
 	allow, reason = verdict(cfg, cfg.RuleCountries(rule), rule.Check, vis, visErr, src, srcErr, gated)
-	return allow, reason, vis
+	// A completed lookup can still produce a denied verdict.
+	probed = (!needVisible || vis != nil) && (!needSource || src != nil)
+	return allow, reason, vis, probed
 }
 
 // Record writes an event produced by a backend (e.g. a block seen on pflog)
