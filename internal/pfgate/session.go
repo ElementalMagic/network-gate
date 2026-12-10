@@ -197,7 +197,7 @@ func (s *session) run(parent context.Context) error {
 			return nil
 		case <-s.b.urgent:
 		case <-s.b.zone:
-			s.logErr(s.apply(ctx, false))
+			s.onZoneGate(ctx)
 		case <-s.b.reload:
 			s.onConfig(ctx)
 		case <-watch.C:
@@ -615,6 +615,37 @@ func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, 
 		}
 	}
 	wg.Wait()
+}
+
+// onZoneGate rewrites rules for the new gate state. When the gate opens
+// because the daemon just reached the VPN exit, paths whose own probes failed
+// earlier (e.g. the tunnel came back after the wake retry window) are probed
+// again at once instead of waiting for the next periodic re-verification.
+func (s *session) onZoneGate(ctx context.Context) {
+	s.logErr(s.apply(ctx, false))
+	if !s.cfg.Timezone.GateEnabled() || s.asleep || s.gateReason != "" || !s.unprobedCheckPaths() {
+		return
+	}
+	s.cancelVerdicts()
+	s.verdictBusy = false
+	s.retryUntil = time.Now().Add(wakeRetryWindow)
+	s.startVerdicts(ctx)
+}
+
+// unprobedCheckPaths reports whether some check rule lacks a probed verdict
+// for a current interface path.
+func (s *session) unprobedCheckPaths() bool {
+	for _, sp := range s.specs {
+		if sp.Action != config.ActionCheck {
+			continue
+		}
+		for k := range s.cands {
+			if v, ok := s.verdicts[vkey{sp.id, k}]; !ok || !v.Allow && v.Info == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *session) onVerdicts(ctx context.Context, r verdictResult) {

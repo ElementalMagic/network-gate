@@ -924,3 +924,30 @@ func (p *routeTestPF) LoadRules(ctx context.Context, ruleset string) error {
 	}
 	return p.fakePF.LoadRules(ctx, ruleset)
 }
+
+func TestGateOpeningReprobesPathsThatFailedEarlier(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true, ExitIP: "192.0.2.200", Zone: "Europe/Berlin"}
+	prober := &fakeProber{} // the tunnel passes no traffic yet: every probe fails
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	var reason atomic.Pointer[string]
+	waiting := "waiting for a verified VPN exit"
+	reason.Store(&waiting)
+	eng.TimezoneGate = func(config.TimezoneConfig) string { return *reason.Load() }
+	pf := &fakePF{tables: map[string][]string{}}
+	b, _ := startWakeSession(t, eng, pf, netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+		Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}})
+	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
+	waitFor(t, "closed rules", func() bool { return strings.Contains(pf.rules(), "ng_r0") })
+	time.Sleep(100 * time.Millisecond) // let the failed verdict round finish
+	if allowed() {
+		t.Fatal("check traffic allowed while every probe fails")
+	}
+
+	// Later the tunnel recovers and the daemon confirms the exit and zone.
+	prober.set("utun16", "DE")
+	open := ""
+	reason.Store(&open)
+	b.TimezoneGateChanged()
+	waitFor(t, "fresh verdict once the gate opens (not the minute re-verification)", allowed)
+}
