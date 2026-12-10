@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"golang.org/x/net/route"
@@ -13,11 +15,17 @@ import (
 
 func (a *app) watchRouteChanges(ctx context.Context) {
 	a.watchTimezoneChanges(ctx, "route", &a.zoneGate.routeWatchLost, func(ready func()) error {
-		return watchRoutes(ctx, ready, func(changes routeChanges) { a.onRouteChanges(ctx, changes) })
+		return watchRoutes(ctx, ready, func(index int, changes routeChanges) {
+			iface, _ := net.InterfaceByIndex(index)
+			a.onRouteChanges(ctx, changes, iface)
+		})
 	})
 }
 
-func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
+func (a *app) onRouteChanges(ctx context.Context, changes routeChanges, iface *net.Interface) {
+	if changes == 0 {
+		return
+	}
 	cfg := a.engine.Config().Timezone
 	ipv4Changed := changes&routeIPv4 != 0 && (cfg.Mode == "apply" || cfg.Mode == "preview")
 	if !ipv4Changed && !cfg.GateEnabled() {
@@ -28,8 +36,27 @@ func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
 	}
 	a.prober.Invalidate()
 	if cfg.GateEnabled() {
-		a.checks.Revoke()
-		a.refreshFirewallRoute(ctx)
+		var name string
+		if iface != nil {
+			name = iface.Name
+		}
+		family := 0
+		switch changes {
+		case routeIPv4:
+			family = 4
+		case routeIPv6:
+			family = 6
+		}
+		if ipv4Changed {
+			// A new IPv4 path invalidates the shared timezone confirmation.
+			a.checks.Revoke()
+		} else {
+			locals := interfaceIPv6Addresses(iface)
+			a.checks.RevokePath(func(ip netip.Addr) bool {
+				return !ip.IsValid() || ip.Is6() && (len(locals) == 0 || slices.Contains(locals, ip))
+			})
+		}
+		a.refreshFirewallRoute(ctx, name, family)
 	}
 	if ipv4Changed {
 		select {
@@ -39,9 +66,25 @@ func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
 	}
 }
 
+func interfaceIPv6Addresses(iface *net.Interface) []netip.Addr {
+	if iface == nil {
+		return nil
+	}
+	addrs, _ := iface.Addrs()
+	var ips []netip.Addr
+	for _, addr := range addrs {
+		if ipNet, ok := addr.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(ipNet.IP); ok && ip.Is6() && !ip.Is4In6() {
+				ips = append(ips, ip)
+			}
+		}
+	}
+	return ips
+}
+
 // Use routing notifications to catch a route that changes and changes back
 // between lookups, including a next-hop change with the same interface.
-func watchRoutes(ctx context.Context, ready func(), changed func(routeChanges)) error {
+func watchRoutes(ctx context.Context, ready func(), changed func(int, routeChanges)) error {
 	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 	if err != nil {
 		return err
@@ -70,14 +113,16 @@ func watchRoutes(ctx context.Context, ready func(), changed func(routeChanges)) 
 		if err != nil {
 			return err
 		}
-		var changes routeChanges
+		byInterface := map[int]routeChanges{}
 		for _, message := range messages {
 			if rt, ok := message.(*route.RouteMessage); ok {
-				changes |= defaultRouteChange(rt)
+				if changes := defaultRouteChange(rt); changes != 0 {
+					byInterface[rt.Index] |= changes
+				}
 			}
 		}
-		if changes != 0 {
-			changed(changes)
+		for index, changes := range byInterface {
+			changed(index, changes)
 		}
 	}
 	return nil
@@ -96,7 +141,7 @@ func defaultRouteChange(rt *route.RouteMessage) routeChanges {
 	default:
 		return 0
 	}
-	if rt.Err != nil || rt.Flags&unix.RTF_WASCLONED != 0 || len(rt.Addrs) <= unix.RTAX_DST {
+	if rt.Err != nil || rt.Flags&(unix.RTF_WASCLONED|unix.RTF_IFSCOPE) != 0 || len(rt.Addrs) <= unix.RTAX_DST {
 		return 0
 	}
 	var mask route.Addr

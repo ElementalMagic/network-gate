@@ -461,9 +461,12 @@ func (s *session) onRevocation(ctx context.Context, r revokeRequest) error {
 	case r.kind == revokePower:
 		return s.onPower(ctx, deadline, r.asleep)
 	case r.kind == revokeRoute && !s.asleep:
-		return s.onPower(ctx, deadline, false)
+		if r.iface == "" && r.family == 0 {
+			return s.onPower(ctx, deadline, false)
+		}
+		return s.onRoute(ctx, deadline, r.iface, r.family)
 	default:
-		return s.revokeRules(deadline)
+		return s.revokeRules(deadline, true)
 	}
 }
 
@@ -473,18 +476,37 @@ func (s *session) onPower(ctx, deadline context.Context, asleep bool) error {
 	s.cancelVerdicts()
 	clear(s.verdicts)
 	s.settleTimer.Stop()
-	err := s.revokeRules(deadline)
+	err := s.revokeRules(deadline, true)
 	if err == nil && !asleep {
 		s.resume(ctx)
 	}
 	return err
 }
 
-func (s *session) revokeRules(ctx context.Context) error {
+func (s *session) onRoute(ctx, deadline context.Context, iface string, family int) error {
+	s.cancelVerdicts()
+	s.settleTimer.Stop()
+	s.scanInterfaces()
+	s.pruneVerdicts()
+	maps.DeleteFunc(s.verdicts, func(k vkey, _ verdict) bool {
+		return (iface == "" || k.Iface.Name == iface) && (family == 0 || k.Iface.Family == family)
+	})
+	if err := s.revokeRules(deadline, false); err != nil {
+		// Let onWatch finish the close before accepting new verdicts.
+		s.asleep, s.wakePending = true, true
+		clear(s.verdicts)
+		return err
+	}
+	s.retryUntil = time.Now().Add(wakeRetryWindow)
+	s.startVerdicts(ctx)
+	return nil
+}
+
+func (s *session) revokeRules(ctx context.Context, all bool) error {
 	var lastErr error
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-		_, err := s.applyRules(attempt, true)
+		_, err := s.applyRules(attempt, all)
 		cancel()
 		if err == nil {
 			if lastErr != nil {

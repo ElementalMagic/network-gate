@@ -92,7 +92,7 @@ func (a *app) invalidateWatcherGap(ctx context.Context) {
 	a.zoneGate.invalidatePath()
 	a.checks.Revoke()
 	a.prober.Invalidate()
-	a.refreshFirewallRoute(ctx)
+	a.refreshFirewallRoute(ctx, "", 0)
 }
 
 // macOS changes the timezone by replacing the localtime symlink. Watch its

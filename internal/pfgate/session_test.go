@@ -547,10 +547,10 @@ func (p *interceptPF) LoadRules(ctx context.Context, ruleset string) error {
 	return p.fakePF.LoadRules(ctx, ruleset)
 }
 
-func startWakeSession(t *testing.T, eng *policy.Engine, pf pfControl, dev netIface) (*Backend, context.Context) {
+func startWakeSession(t *testing.T, eng *policy.Engine, pf pfControl, devs ...netIface) (*Backend, context.Context) {
 	t.Helper()
 	b := New(Options{Engine: eng, Logger: discard})
-	s := newSession(b, hooks{pf: pf, interfaces: func() ([]netIface, error) { return []netIface{dev}, nil },
+	s := newSession(b, hooks{pf: pf, interfaces: func() ([]netIface, error) { return devs, nil },
 		resolver: fakeResolver{}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	done := make(chan error, 1)
@@ -736,7 +736,7 @@ func TestRouteChangeDiscardsPreviouslyAllowedInterfaceVerdicts(t *testing.T) {
 	allowed := func() bool { return strings.Contains(pf.rules(), "pass out on utun16 inet to <ng_r0>") }
 	waitFor(t, "verified tunnel", allowed)
 	prober.set("utun16", "NL")
-	if err := b.RouteChanged(ctx); err != nil || allowed() {
+	if err := b.RouteChanged(ctx, "", 0); err != nil || allowed() {
 		t.Fatalf("changed default route retained prior permissions: error %v, open = %v", err, allowed())
 	}
 }
@@ -869,4 +869,58 @@ func TestLateSleepAfterGateOffReloadKeepsFirewallOpen(t *testing.T) {
 	if err := b.PowerChange(ctx, true); err != nil || !allowed() {
 		t.Fatalf("late sleep closed gate-off check rules: error %v, open = %v", err, allowed())
 	}
+}
+
+func TestRouteChangeRevokesOnlyAffectedInterfaceFamily(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Timezone = config.TimezoneConfig{Mode: "apply", Gate: true}
+	prober := &fakeProber{}
+	prober.set("utun16", "DE")
+	prober.set("utun17", "DE")
+	eng := policy.New(cfg, prober, nil, nil, discard)
+	pf := &fakePF{tables: map[string][]string{}}
+	var capture atomic.Bool
+	closed := make(chan string, 1)
+	hooked := &routeTestPF{fakePF: pf, capture: &capture, closed: closed}
+	b, ctx := startWakeSession(t, eng, hooked,
+		netIface{Name: "utun16", Index: 33, Flags: net.FlagUp,
+			Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}},
+		netIface{Name: "utun17", Index: 34, Flags: net.FlagUp,
+			Addrs: []netip.Addr{netip.MustParseAddr("2001:db8::2")}},
+	)
+	allowed := func(iface, family string) bool {
+		return strings.Contains(pf.rules(), "pass out on "+iface+" "+family+" to <ng_r0>")
+	}
+	waitFor(t, "initial verdicts", func() bool {
+		return allowed("utun16", "inet") && allowed("utun16", "inet6") && allowed("utun17", "inet6")
+	})
+	// Capture the priority rewrite, before any fresh verdict can be applied.
+	capture.Store(true)
+	if err := b.RouteChanged(ctx, "utun16", 6); err != nil {
+		t.Fatal(err)
+	}
+	var closedRules string
+	select {
+	case closedRules = <-closed:
+	case <-ctx.Done():
+		t.Fatal("route change did not rewrite the firewall rules")
+	}
+	if !strings.Contains(closedRules, "pass out on utun17 inet6 to <ng_r0>") ||
+		!strings.Contains(closedRules, "pass out on utun16 inet to <ng_r0>") ||
+		strings.Contains(closedRules, "pass out on utun16 inet6 to <ng_r0>") {
+		t.Fatalf("route change did not isolate the affected IPv6 tunnel:\n%s", closedRules)
+	}
+}
+
+type routeTestPF struct {
+	*fakePF
+	capture *atomic.Bool
+	closed  chan string
+}
+
+func (p *routeTestPF) LoadRules(ctx context.Context, ruleset string) error {
+	if p.capture.Swap(false) {
+		p.closed <- ruleset
+	}
+	return p.fakePF.LoadRules(ctx, ruleset)
 }

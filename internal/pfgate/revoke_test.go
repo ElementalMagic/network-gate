@@ -32,7 +32,7 @@ func TestRevocationsFailWhenBackendExits(t *testing.T) {
 	}()
 	<-started
 	reply := make(chan error, 1)
-	go func() { reply <- b.RouteChanged(ctx) }()
+	go func() { reply <- b.RouteChanged(ctx, "", 0) }()
 	waitFor(t, "queued route revocation", func() bool {
 		b.priorityMu.Lock()
 		defer b.priorityMu.Unlock()
@@ -73,7 +73,7 @@ func TestRevokeRetriesLogOnlyFirstFailureAndOutcome(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	if err := s.revokeRules(ctx); err != nil || attempts != 4 {
+	if err := s.revokeRules(ctx, true); err != nil || attempts != 4 {
 		t.Fatalf("revokeRules() = %v after %d attempts", err, attempts)
 	}
 	if logs := output.String(); strings.Count(logs, "temporary load failure") != 1 || !strings.Contains(logs, "revocation succeeded") {

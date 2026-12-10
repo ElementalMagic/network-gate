@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"net/netip"
 	"sync"
 )
 
@@ -33,6 +35,16 @@ func (r *Registry) Epoch() uint64 {
 
 // Revoke cancels dials and closes both sides of established connections.
 func (r *Registry) Revoke() {
+	r.revoke(nil)
+}
+
+// RevokePath cancels pending dials and established sockets on the affected
+// path. Pending dials may try several targets and have no bound address yet.
+func (r *Registry) RevokePath(affected func(netip.Addr) bool) {
+	r.revoke(affected)
+}
+
+func (r *Registry) revoke(affected func(netip.Addr) bool) {
 	if r == nil {
 		return
 	}
@@ -40,13 +52,20 @@ func (r *Registry) Revoke() {
 	defer r.mu.Unlock()
 	r.epoch++
 	for lease := range r.active {
+		if affected != nil {
+			if up, ok := lease.upstream.(interface{ LocalAddr() net.Addr }); ok {
+				if local, ok := up.LocalAddr().(*net.TCPAddr); ok && !affected(local.AddrPort().Addr().Unmap().WithZone("")) {
+					continue
+				}
+			}
+		}
+		delete(r.active, lease)
 		lease.cancel()
 		abort(lease.client)
 		if lease.upstream != nil {
 			abort(lease.upstream)
 		}
 	}
-	clear(r.active)
 }
 
 // Begin rejects a decision made before a revocation and checks the current

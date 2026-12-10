@@ -55,6 +55,8 @@ type revokeRequest struct {
 	ctx    context.Context
 	kind   revokeKind
 	asleep bool
+	iface  string
+	family int
 	done   chan error
 }
 
@@ -124,8 +126,8 @@ func (b *Backend) CloseTimezoneGate(ctx context.Context) error {
 }
 
 // RouteChanged withdraws cached interface verdicts as well as permissions.
-func (b *Backend) RouteChanged(ctx context.Context) error {
-	return b.revoke(revokeRequest{ctx: ctx, kind: revokeRoute})
+func (b *Backend) RouteChanged(ctx context.Context, iface string, family int) error {
+	return b.revoke(revokeRequest{ctx: ctx, kind: revokeRoute, iface: iface, family: family})
 }
 
 func (b *Backend) revoke(r revokeRequest) error {

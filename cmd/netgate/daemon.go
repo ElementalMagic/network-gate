@@ -300,13 +300,13 @@ func (a *app) onPower(ctx context.Context, event power.Event) {
 	a.kickRouteProbe()
 }
 
-func (a *app) refreshFirewallRoute(ctx context.Context) {
+func (a *app) refreshFirewallRoute(ctx context.Context, iface string, family int) {
 	if a.routeFirewall == nil {
 		return
 	}
 	closeCtx, cancel := context.WithTimeout(ctx, powerCloseBudget)
 	defer cancel()
-	if err := a.routeFirewall(closeCtx); err != nil && ctx.Err() == nil {
+	if err := a.routeFirewall(closeCtx, iface, family); err != nil && ctx.Err() == nil {
 		a.log.Warn("timezone: could not confirm pf closure after route change", "err", err)
 	}
 }
@@ -428,7 +428,7 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 			invalidate()
 			updateGate(cfg)
 			if reverifyPF && cfg.GateEnabled() {
-				a.refreshFirewallRoute(ctx)
+				a.refreshFirewallRoute(ctx, "", 0)
 			}
 			timer.Reset(0)
 		}
@@ -493,7 +493,7 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 				if lastPath != nil && probePath != lastPath && probeConfig.GateEnabled() {
 					a.prober.Invalidate()
 					updateGate(probeConfig)
-					a.refreshFirewallRoute(ctx)
+					a.refreshFirewallRoute(ctx, "", 0)
 				}
 				lastPath = probePath
 			}

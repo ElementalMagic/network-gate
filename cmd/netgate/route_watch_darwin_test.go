@@ -63,20 +63,20 @@ func TestRouteSecondHalfChangeRevokesFirewallAndIPv4Confirmation(t *testing.T) {
 	a.zoneGate.powerAvailable(nil)
 	a.zoneGate.observe(cfg.Timezone, nil, a.zoneGate.snapshot(), netip.MustParseAddr(cfg.Timezone.ExitIP))
 	calls := 0
-	a.routeFirewall = func(context.Context) error { calls++; return nil }
+	a.routeFirewall = func(context.Context, string, int) error { calls++; return nil }
 
 	// The first half stays in place. Only the second half is replaced.
 	msg := &route.RouteMessage{Type: unix.RTM_CHANGE, Addrs: make([]route.Addr, unix.RTAX_MAX)}
 	msg.Addrs[unix.RTAX_DST] = &route.Inet6Addr{IP: [16]byte{128}}
 	msg.Addrs[unix.RTAX_NETMASK] = &route.Inet6Addr{IP: [16]byte{128}}
-	a.onRouteChanges(context.Background(), defaultRouteChange(msg))
+	a.onRouteChanges(context.Background(), defaultRouteChange(msg), nil)
 	if reason := a.zoneGate.reason(cfg.Timezone); calls != 1 || reason != "" {
 		t.Fatalf("IPv6 change: firewall revocations = %d, zone gate = %q", calls, reason)
 	}
 
 	msg.Addrs[unix.RTAX_DST] = &route.Inet4Addr{IP: [4]byte{128}}
 	msg.Addrs[unix.RTAX_NETMASK] = &route.Inet4Addr{IP: [4]byte{128}}
-	a.onRouteChanges(context.Background(), defaultRouteChange(msg))
+	a.onRouteChanges(context.Background(), defaultRouteChange(msg), nil)
 	if reason := a.zoneGate.reason(cfg.Timezone); calls != 2 || reason != waitingForVPN {
 		t.Fatalf("IPv4 change: firewall revocations = %d, zone gate = %q", calls, reason)
 	}
@@ -84,6 +84,18 @@ func TestRouteSecondHalfChangeRevokesFirewallAndIPv4Confirmation(t *testing.T) {
 	case <-a.defaultRouteChanged:
 	default:
 		t.Fatal("IPv4 change did not request a fresh default route probe")
+	}
+}
+
+func TestRouteIgnoresScopedDefaultOnSecondaryInterface(t *testing.T) {
+	msg := &route.RouteMessage{
+		Type: unix.RTM_CHANGE, Flags: unix.RTF_IFSCOPE, Index: 44,
+		Addrs: make([]route.Addr, unix.RTAX_MAX),
+	}
+	msg.Addrs[unix.RTAX_DST] = &route.Inet6Addr{}
+	msg.Addrs[unix.RTAX_NETMASK] = &route.Inet6Addr{}
+	if changes := defaultRouteChange(msg); changes != 0 {
+		t.Fatalf("interface-scoped IPv6 default on secondary utun would revoke paths: %v", changes)
 	}
 }
 
@@ -128,7 +140,10 @@ func TestTimezoneWatcherLossRequiresResubscriptionAndFreshVerification(t *testin
 						"zone":  &a.zoneGate.zoneWatchLost,
 					}[watcher]
 					revoked := 0
-					a.routeFirewall = func(context.Context) error {
+					a.routeFirewall = func(_ context.Context, iface string, family int) error {
+						if iface != "" || family != 0 {
+							t.Fatalf("watcher loss must invalidate every path, got %q/v%d", iface, family)
+						}
 						revoked++
 						return nil
 					}

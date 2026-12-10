@@ -119,7 +119,7 @@ type app struct {
 	zoneGate            *zoneGate
 	zoneGateChanged     func()
 	closeZoneFirewall   func(context.Context) error
-	routeFirewall       func(context.Context) error
+	routeFirewall       func(context.Context, string, int) error
 	checks              *checkconn.Registry
 }
 
