@@ -1,0 +1,126 @@
+package main
+
+import (
+	"errors"
+	"netgate/internal/config"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestTimezoneRepairsDriftWhileVPNStaysConnected(t *testing.T) {
+	cfg := config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1", Zone: "Europe/Berlin"}
+	home := clockState{"Europe/Moscow", true}
+	want := clockState{cfg.Zone, false}
+	current := home
+	writes := 0
+	c := zoneController{path: filepath.Join(t.TempDir(), "saved"), read: func() (clockState, error) { return current, nil }, set: func(s clockState) error { current = s; writes++; return nil }}
+	step := func(ip string) {
+		t.Helper()
+		if _, err := c.step(cfg, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(cfg.ExitIP)
+	step(cfg.ExitIP)
+	step(cfg.ExitIP)
+	if writes != 1 || current != want {
+		t.Fatalf("initial apply: %d writes, state %+v", writes, current)
+	}
+	current = clockState{home.Zone, false} // timed changed the zone, not the auto preference
+	step(cfg.ExitIP)
+	step(cfg.ExitIP)
+	if current != want || writes != 2 {
+		t.Fatalf("unrepaired drift or redundant writes: %d writes, state %+v", writes, current)
+	}
+	step("")
+	step("")
+	if current != home {
+		t.Fatalf("lost original settings: %+v", current)
+	}
+}
+
+func TestTimezoneTwoExits(t *testing.T) {
+	cfg := config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1, 192.0.2.2", Zone: "Europe/Berlin"}
+	home := clockState{"Europe/Moscow", true}
+	cur := home
+	writes := 0
+	c := zoneController{path: filepath.Join(t.TempDir(), "saved"), read: func() (clockState, error) { return cur, nil }, set: func(s clockState) error { cur = s; writes++; return nil }}
+	step := func(ip string) {
+		t.Helper()
+		if _, err := c.step(cfg, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step("192.0.2.2")
+	step("192.0.2.2")
+	if cur.Zone != cfg.Zone {
+		t.Fatal("second listed exit did not apply zone", cur)
+	}
+	step("192.0.2.1")
+	step("192.0.2.1")
+	if cur.Zone != cfg.Zone || writes != 1 {
+		t.Fatal("unexpected write switching between listed exits", cur, writes)
+	}
+	step("192.0.2.12")
+	step("192.0.2.12")
+	if cur != home || writes != 2 {
+		t.Fatal("unlisted exit did not restore", cur, writes)
+	}
+}
+
+func TestTimezoneLifecycle(t *testing.T) {
+	cfg := config.TimezoneConfig{Mode: "preview", ExitIP: "192.0.2.1", Zone: "Europe/Berlin"}
+	home := clockState{"Europe/Moscow", true}
+	current := home
+	writes := 0
+	path := filepath.Join(t.TempDir(), "saved")
+	newController := func() *zoneController {
+		return &zoneController{path: path, read: func() (clockState, error) { return current, nil }, set: func(s clockState) error { writes++; current = s; return nil }}
+	}
+	c := newController()
+	step := func(ip string) {
+		t.Helper()
+		if _, err := c.step(cfg, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(cfg.ExitIP)
+	step(cfg.ExitIP)
+	if writes != 0 {
+		t.Fatal("preview changed clock")
+	}
+	cfg.Mode = "apply"
+	step(cfg.ExitIP)
+	if writes != 0 {
+		t.Fatal("no debounce")
+	}
+	step(cfg.ExitIP)
+	if current != (clockState{cfg.Zone, false}) {
+		t.Fatal(current)
+	}
+	c = newController()
+	step("")
+	if current.Zone != cfg.Zone {
+		t.Fatal("transient error reset clock")
+	}
+	step("")
+	if current != home {
+		t.Fatal("recovery after restart", current)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("journal not cleared", err)
+	}
+	step(cfg.ExitIP)
+	step(cfg.ExitIP)
+	c.set = func(clockState) error { return errors.New("restore failed") }
+	cfg.Mode = "off"
+	if _, err := c.step(cfg, ""); err == nil {
+		t.Fatal("restore failure hidden")
+	}
+	c = newController()
+	step("")
+	if current != home {
+		t.Fatal("failed restore lost journal")
+	}
+}

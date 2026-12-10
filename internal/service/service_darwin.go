@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -57,7 +58,18 @@ func Install(exe string, args []string) error {
 </plist>
 `, label, progArgs.String(), envMarker, logPath, logPath)
 
-	_ = exec.Command("launchctl", "bootout", "system/"+label).Run() // replace a previous install
+	// bootout may return before launchd removes the old label. An immediate
+	// bootstrap then fails with EIO and leaves protection stopped.
+	target := "system/" + label
+	if err := exec.Command("/bin/launchctl", "bootout", target).Run(); err == nil {
+		deadline := time.Now().Add(20 * time.Second)
+		for exec.Command("/bin/launchctl", "print", target).Run() == nil {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("previous service %s did not unload", label)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 		return err
 	}

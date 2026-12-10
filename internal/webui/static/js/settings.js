@@ -81,6 +81,9 @@ function render() {
   });
 
   const set = (fn) => (v) => { fn(v); touch('settings'); };
+  const tz = d.timezone || (d.timezone = { mode: '', exit_ip: '', zone: '' });
+  const tzText = (key, example) => h('input', {type: 'text', value: tz[key] || '', placeholder: example,
+    'aria-labelledby': `timezone.${key}-label`, oninput: e => { tz[key] = e.target.value.trim(); touch('settings'); }});
 
   replace(root,
     h('div', { class: 'view-head' },
@@ -114,6 +117,16 @@ function render() {
         field('geo.strict', 'Геолокация', toggle('set-strict', d.geo.strict, 'Строгая проверка',
           'Включено: пропускать, только если разрешены и выбранная страна, и страна по Cloudflare, и страна по офлайн-базе.',
           set((v) => { d.geo.strict = v; })))),
+
+      h('section', { class: 'settings-group' },
+        h('h2', null, 'Часовой пояс Mac'),
+        field('timezone.mode', 'При совпадении выходного IP', radios('timezone_mode', tz.mode || 'off', [
+          ['off', 'Выключено', 'Оставить системные настройки macOS как есть'],
+          ['preview', 'Только журнал', 'Записать решение в /var/log/netgate.log, не меняя часы'],
+          ['apply', 'Переключать', 'Меняет пояс всего Mac. При отключении возвращает прежний пояс и настройку автоопределения.'],
+        ], set(v => { tz.mode = v; }), 'timezone.mode-label')),
+        field('timezone.exit_ip', 'Внешние IP VPN', tzText('exit_ip','192.0.2.1, 192.0.2.2'), 'Укажите один IP или несколько через запятую. Выбранный пояс применяется при совпадении с любым из них на основном маршруте.'),
+        field('timezone.zone', 'Часовой пояс', tzText('zone','Europe/Berlin'), 'Имя зоны в формате Регион/Город.')),
 
       h('section', { class: 'settings-group' },
         h('h2', null, 'Журнал'),

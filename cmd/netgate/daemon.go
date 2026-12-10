@@ -24,7 +24,7 @@ import (
 	"netgate/internal/webui"
 )
 
-const version = "0.4.0"
+const version = "0.4.3"
 
 func cmdRun(args []string) error {
 	fs, cfgPath := newFlags("run")
@@ -95,7 +95,8 @@ func runDaemon(ctx context.Context, cfgPath string, sysProxy bool) error {
 		warmer.Kick()
 	})
 	a.engine.OnPauseChange(reloadFirewall)
-	go a.watchDefaultRoute(ctx)
+	wg.Add(1)
+	go func() { defer wg.Done(); a.watchDefaultRoute(ctx) }()
 
 	if a.cfg.UI.Listen != "off" {
 		if err := a.startUI(ctx, statuses, &wg); err != nil {
@@ -233,6 +234,8 @@ func (a *app) watchConfig(ctx context.Context, path string, onReload func()) {
 // watchDefaultRoute logs the real and default-route countries at startup and
 // whenever they change (e.g. a VPN connects or drops).
 func (a *app) watchDefaultRoute(ctx context.Context) {
+	z := newZoneController()
+	defer z.observe(a, config.TimezoneConfig{}, "")
 	var lastSrc, lastVis string
 	for {
 		if src, err := a.prober.Source(ctx); err != nil {
@@ -244,7 +247,16 @@ func (a *app) watchDefaultRoute(ctx context.Context) {
 			a.log.Info("source (real location)", "country", orUnknown(src.Country), "ip", src.PublicIP, "iface", src.Interface)
 			lastSrc = k
 		}
-		if vis, err := a.prober.Visible(ctx, defaultRouteProbes[0]); err != nil {
+		vis, err := a.prober.Visible(ctx, defaultRouteProbes[0])
+		ip := ""
+		if err == nil && vis.PublicIP.IsValid() {
+			ip = vis.PublicIP.String()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		z.observe(a, a.engine.Config().Timezone, ip)
+		if err != nil {
 			if lastVis != "error" {
 				a.log.Warn("visible country via default route unknown", "err", err)
 			}

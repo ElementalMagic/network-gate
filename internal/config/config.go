@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,7 @@ const (
 )
 
 type Config struct {
+	Timezone          TimezoneConfig `yaml:"timezone,omitempty" json:"timezone"`
 	Listen            string         `yaml:"listen" json:"listen"`
 	ExpectedCountries []string       `yaml:"expected_countries" json:"expected_countries"`
 	DefaultAction     string         `yaml:"default_action" json:"default_action"`
@@ -56,6 +58,44 @@ type Config struct {
 	// Path is the file the config was loaded from; relative paths inside the
 	// config are resolved against its directory.
 	Path string `yaml:"-" json:"-"`
+}
+
+type TimezoneConfig struct {
+	Mode   string `yaml:"mode" json:"mode"`
+	ExitIP string `yaml:"exit_ip" json:"exit_ip"`
+	Zone   string `yaml:"zone" json:"zone"`
+}
+
+// ExitAddresses accepts both the original single IP and a comma-separated list.
+func (t TimezoneConfig) ExitAddresses() ([]netip.Addr, error) {
+	var result []netip.Addr
+	for raw := range strings.SplitSeq(t.ExitIP, ",") {
+		item := strings.TrimSpace(raw)
+		ip, err := netip.ParseAddr(item)
+		if err != nil || ip.Zone() != "" || !ip.Unmap().IsGlobalUnicast() {
+			return nil, fmt.Errorf("timezone.exit_ip: неверный IP-адрес %q; разделяйте адреса запятыми", item)
+		}
+		result = append(result, ip.Unmap())
+	}
+	return result, nil
+}
+
+func (t TimezoneConfig) validate() error {
+	switch t.Mode {
+	case "", "off":
+		return nil
+	case "preview", "apply":
+	default:
+		return errors.New("timezone.mode: off, preview or apply required")
+	}
+	if _, err := t.ExitAddresses(); err != nil {
+		return err
+	}
+	if !strings.Contains(t.Zone, "/") || strings.HasPrefix(t.Zone, "/") || strings.Contains(t.Zone, "..") {
+		return errors.New("timezone.zone: expected Area/City")
+	}
+	_, err := time.LoadLocation(t.Zone)
+	return err
 }
 
 // FirewallConfig controls system-wide interception, which sees every program
@@ -213,6 +253,9 @@ func Load(path string) (*Config, error) {
 func (c *Config) Finalize(path string) error {
 	c.Path = path
 	c.setDefaults()
+	if err := c.Timezone.validate(); err != nil {
+		return err
+	}
 	return c.validate()
 }
 
