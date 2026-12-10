@@ -7,4 +7,4 @@ import (
 	"log/slog"
 )
 
-func run(context.Context, *slog.Logger, func(Event)) {}
+func run(context.Context, *slog.Logger, func(Event), func(error)) {}

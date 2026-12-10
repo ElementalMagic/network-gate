@@ -9,6 +9,9 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
+
+	"netgate/internal/checkconn"
 	"time"
 )
 
@@ -21,6 +24,7 @@ const (
 // Server is a proxy that serves HTTP (CONNECT and plain forwarding) and
 // SOCKS5 on a single listener, consulting Decider before every upstream dial.
 type Server struct {
+	Checks      *checkconn.Registry
 	Addr        string        // listen address, e.g. "127.0.0.1:8899"
 	Decider     Decider       // required
 	Logger      *slog.Logger  // nil = slog.Default()
@@ -138,35 +142,56 @@ type session struct {
 func (h *session) decide(proto, host string, port uint16) Decision {
 	ctx, cancel := context.WithTimeout(h.ctx, decideTimeout)
 	defer cancel()
-	return h.srv.Decider.Decide(ctx, Request{
+	epoch := h.srv.Checks.Epoch()
+	d := h.srv.Decider.Decide(ctx, Request{
 		Proto:  proto,
 		Client: h.conn.RemoteAddr().String(),
 		Host:   host,
 		Port:   port,
 	})
+	d.epoch = epoch
+	return d
 }
 
 var errNoTargets = errors.New("no target addresses")
 
 // dial connects to the first reachable target, trying them in order. It never
 // resolves names: only the vetted addresses are dialled.
-func (h *session) dial(targets []netip.Addr, port uint16) (net.Conn, error) {
-	if len(targets) == 0 {
-		return nil, errNoTargets
+func (h *session) dial(decision Decision, port uint16) (net.Conn, func(), error) {
+	if len(decision.Targets) == 0 {
+		return nil, nil, errNoTargets
+	}
+	ctx := h.ctx
+	var lease *checkconn.Lease
+	if decision.Check {
+		var err error
+		ctx, lease, err = h.srv.Checks.Begin(ctx, decision.epoch, h.conn)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	d := net.Dialer{Timeout: h.srv.dialTimeout()}
 	var errs []error
-	for _, ip := range targets {
-		c, err := d.DialContext(h.ctx, "tcp", netip.AddrPortFrom(ip.Unmap(), port).String())
+	for _, ip := range decision.Targets {
+		if decision.Control != nil {
+			d.Control = func(_, _ string, raw syscall.RawConn) error { return decision.Control(ip, raw) }
+		}
+		c, err := d.DialContext(ctx, "tcp", netip.AddrPortFrom(ip.Unmap(), port).String())
 		if err == nil {
-			return c, nil
+			if !lease.Attach(c) {
+				lease.Release()
+				return nil, nil, ctx.Err()
+			}
+			closeUp := closeOnCancel(ctx, c)
+			return c, func() { closeUp(); lease.Release() }, nil
 		}
 		errs = append(errs, err)
-		if h.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			break
 		}
 	}
-	return nil, errors.Join(errs...)
+	lease.Release()
+	return nil, nil, errors.Join(errs...)
 }
 
 // tunnel forwards bytes the client already sent (still sitting in the read

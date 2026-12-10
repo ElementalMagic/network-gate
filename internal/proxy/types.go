@@ -5,6 +5,7 @@ package proxy
 import (
 	"context"
 	"net/netip"
+	"syscall"
 )
 
 // Request describes one outgoing connection attempt seen by the proxy.
@@ -17,7 +18,10 @@ type Request struct {
 
 // Decision is the Decider's verdict.
 type Decision struct {
-	Allow bool
+	Allow   bool
+	Check   bool
+	Control func(netip.Addr, syscall.RawConn) error
+	epoch   uint64
 	// Targets are the vetted destination addresses to dial, in order, when
 	// Allow is true. The proxy must dial only these (never re-resolve Host),
 	// trying the next one if a dial fails.

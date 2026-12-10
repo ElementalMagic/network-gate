@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"netgate/internal/checkconn"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ func needSourcePorts(t *testing.T) {
 
 type fakeDecider struct {
 	allow    atomic.Bool
+	check    bool
 	decided  atomic.Int32
 	recheck  atomic.Int32
 	mu       sync.Mutex
@@ -42,7 +44,7 @@ func (d *fakeDecider) DecideFlow(_ context.Context, f policy.Flow) policy.FlowVe
 	d.mu.Lock()
 	d.lastFlow = f
 	d.mu.Unlock()
-	return policy.FlowVerdict{Allow: d.allow.Load(), Reason: "test"}
+	return policy.FlowVerdict{Allow: d.allow.Load(), Reason: "test", Check: d.check}
 }
 
 func (d *fakeDecider) RecheckFlow(_ context.Context, f policy.Flow, _ bool) policy.FlowVerdict {
@@ -97,13 +99,18 @@ func start(t *testing.T, lookup func(netip.AddrPort) (Origin, error), allow bool
 
 func startWith(t *testing.T, lookup func(netip.AddrPort) (Origin, error), allow, loopbackOK bool) *env {
 	t.Helper()
+	return startWithChecks(t, lookup, allow, loopbackOK, nil)
+}
+
+func startWithChecks(t *testing.T, lookup func(netip.AddrPort) (Origin, error), allow, loopbackOK bool, checks *checkconn.Registry) *env {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec := &fakeDecider{}
+	dec := &fakeDecider{check: checks != nil}
 	dec.allow.Store(allow)
-	srv := &Server{Decider: dec, Lookup: lookup, PortLo: testLo, PortHi: testHi, DialTimeout: 2 * time.Second,
+	srv := &Server{Decider: dec, Checks: checks, Lookup: lookup, PortLo: testLo, PortHi: testHi, DialTimeout: 2 * time.Second,
 		Logger: slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug})), allowLoopback: loopbackOK}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &env{srv: srv, ln: ln, cancel: cancel, served: make(chan error, 1), dec: dec}
@@ -331,4 +338,15 @@ func TestLocalAddressRefused(t *testing.T) {
 	if n := e.dec.decided.Load(); n != 0 {
 		t.Errorf("%s: decided %d times, want 0", local, n)
 	}
+}
+
+func TestRelayClosesCheckTunnelWhenGateCloses(t *testing.T) {
+	needSourcePorts(t)
+	up := newEcho(t)
+	checks := &checkconn.Registry{}
+	e := startWithChecks(t, to(up.addr()), true, true, checks)
+	c := e.dial(t)
+	roundTrip(t, c, "before")
+	checks.Revoke()
+	expectClosed(t, c, 2*time.Second)
 }

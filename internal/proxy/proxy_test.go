@@ -16,10 +16,12 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
+	"netgate/internal/checkconn"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -60,14 +62,19 @@ func blockWith(reason string) *fakeDecider {
 
 // startProxy serves a proxy on a random loopback port. stop cancels the
 // server context and returns Serve's result; it also runs on cleanup.
-func startProxy(t *testing.T, d Decider) (addr string, stop func() error) {
+func startProxy(t *testing.T, d Decider) (string, func() error) {
+	t.Helper()
+	return startProxyWithChecks(t, d, nil)
+}
+
+func startProxyWithChecks(t *testing.T, d Decider, checks *checkconn.Registry) (addr string, stop func() error) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &Server{Decider: d, Logger: slog.New(slog.DiscardHandler), DialTimeout: 2 * time.Second}
+	srv := &Server{Decider: d, Checks: checks, Logger: slog.New(slog.DiscardHandler), DialTimeout: 2 * time.Second}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ctx, ln) }()
 	stop = sync.OnceValue(func() error {
@@ -700,4 +707,54 @@ func TestSplitHostPort(t *testing.T) {
 			t.Errorf("splitHostPort(%q, %d) = %q, %d, %v", tt.in, tt.def, host, port, err)
 		}
 	}
+}
+
+func TestProxyRevokesCheckTunnels(t *testing.T) {
+	checks := &checkconn.Registry{}
+	echo := startEcho(t)
+	d := &fakeDecider{fn: func(r Request) Decision {
+		return Decision{Allow: true, Check: r.Host == "protected.test", Targets: []netip.Addr{loopback}}
+	}}
+	addr, _ := startProxyWithChecks(t, d, checks)
+	open := func(host string) (*net.TCPConn, *bufio.Reader) {
+		c := dialProxy(t, addr)
+		target := net.JoinHostPort(host, strconv.Itoa(int(echo)))
+		mustWrite(t, c, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\nhello")
+		br := bufio.NewReader(c)
+		expectRead(t, br, "HTTP/1.1 200 Connection established\r\n\r\nhello")
+		return c, br
+	}
+	_, protected := open("protected.test")
+	ordinary, br := open("ordinary.test")
+	checks.PowerChange(true)
+	if _, err := protected.ReadByte(); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("checked tunnel still open: %v", err)
+	}
+	mustWrite(t, ordinary, "still open")
+	expectRead(t, br, "still open")
+}
+
+func TestProxyRejectsDecisionRevokedBeforeDial(t *testing.T) {
+	checks := &checkconn.Registry{}
+	echo := startEcho(t)
+	started, finish := make(chan struct{}), make(chan struct{})
+	d := &fakeDecider{fn: func(Request) Decision {
+		close(started)
+		<-finish
+		return Decision{Allow: true, Check: true, Targets: []netip.Addr{loopback}}
+	}}
+	addr, _ := startProxyWithChecks(t, d, checks)
+	c := dialProxy(t, addr)
+	target := net.JoinHostPort("protected.test", strconv.Itoa(int(echo)))
+	mustWrite(t, c, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+	select {
+	case <-started:
+	case <-time.After(testTimeout):
+		close(finish)
+		t.Fatal("decision did not start")
+	}
+	checks.PowerChange(true)
+	checks.PowerChange(false)
+	close(finish)
+	expectRead(t, c, "HTTP/1.1 502 Bad Gateway")
 }

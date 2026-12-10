@@ -23,6 +23,13 @@ type clockState struct {
 	Zone string
 	Auto bool
 }
+type timezoneJournal struct {
+	clockState
+	Target  string `json:",omitempty"`
+	ExitIP  string `json:",omitempty"`
+	Applied bool   `json:",omitempty"`
+}
+
 type zoneController struct {
 	path        string
 	read        func() (clockState, error)
@@ -30,6 +37,7 @@ type zoneController struct {
 	config      config.TimezoneConfig
 	candidate   string
 	stable      string
+	pending     *timezoneJournal
 	lastMessage string
 }
 
@@ -37,8 +45,8 @@ func newZoneController() *zoneController {
 	return &zoneController{path: zoneJournal, read: readClock, set: setClock}
 }
 
-func (c *zoneController) base() (clockState, bool, error) {
-	var s clockState
+func (c *zoneController) base() (timezoneJournal, bool, error) {
+	var s timezoneJournal
 	b, err := os.ReadFile(c.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, false, nil
@@ -61,7 +69,7 @@ func zoneNameOK(zone string) bool {
 	_, err := time.LoadLocation(zone)
 	return err == nil
 }
-func (c *zoneController) save(s clockState) error {
+func (c *zoneController) save(s timezoneJournal, replace bool) error {
 	f, err := os.CreateTemp(filepath.Dir(c.path), ".netgate-timezone-*")
 	if err != nil {
 		return err
@@ -78,6 +86,9 @@ func (c *zoneController) save(s clockState) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if replace {
+		return os.Rename(f.Name(), c.path)
+	}
 	return os.Link(f.Name(), c.path)
 }
 func (c *zoneController) restore() (bool, error) {
@@ -85,7 +96,15 @@ func (c *zoneController) restore() (bool, error) {
 	if err != nil || !exists {
 		return false, err
 	}
-	if err = c.set(before); err != nil {
+	if before.Target != "" {
+		// Record the restore before touching the clock. A restart during
+		// restore must not pick up a target we have already left.
+		if err := c.save(timezoneJournal{clockState: before.clockState}, true); err != nil {
+			return false, err
+		}
+	}
+	c.pending = nil
+	if err = c.set(before.clockState); err != nil {
 		return false, err
 	}
 	return true, os.Remove(c.path)
@@ -96,7 +115,23 @@ func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, err
 	clockConfig := cfg
 	clockConfig.Gate = false
 	if c.config != clockConfig {
-		c.config, c.candidate, c.stable = clockConfig, "", ""
+		stable := ""
+		c.pending = nil
+		if cfg.Mode == "apply" {
+			saved, _, err := c.base()
+			if err != nil {
+				return "", err
+			}
+			if saved.Target == cfg.Zone && saved.ExitIP == cfg.ExitIP && saved.Target != "" {
+				stable = "match"
+				if !saved.Applied {
+					// The confirmed target was journaled before touching
+					// the clock. Finish an interrupted apply.
+					c.pending = &saved
+				}
+			}
+		}
+		c.config, c.candidate, c.stable = clockConfig, "", stable
 	}
 	// Leaving apply mode is explicit; don't wait for two probes to restore.
 	if cfg.Mode != "apply" {
@@ -146,22 +181,27 @@ func (c *zoneController) step(cfg config.TimezoneConfig, ip string) (string, err
 			msg = "исходный пояс восстановлен"
 		}
 	} else {
-		_, exists, err := c.base()
+		saved, exists, err := c.base()
 		if err != nil {
 			return "", err
 		}
 		if !exists {
-			s, err := c.read()
+			saved.clockState, err = c.read()
 			if err != nil {
 				return "", err
 			}
-			if err = c.save(s); err != nil {
-				return "", err
-			}
+		}
+		saved.Target, saved.ExitIP, saved.Applied = cfg.Zone, cfg.ExitIP, false
+		if err := c.save(saved, exists); err != nil {
+			return "", err
 		}
 		if err := c.set(clockState{cfg.Zone, false}); err != nil {
 			_, rollbackErr := c.restore()
 			return "", errors.Join(err, rollbackErr)
+		}
+		c.pending, c.stable = &saved, "match"
+		if err := c.finishApply(); err != nil {
+			return "", err
 		}
 		msg = "установлен пояс " + cfg.Zone
 	}
@@ -179,13 +219,30 @@ func (c *zoneController) reassert(cfg config.TimezoneConfig) (string, error) {
 		return "", err
 	}
 	want := clockState{Zone: cfg.Zone}
+	if current != want {
+		if err := c.set(want); err != nil {
+			return "", err
+		}
+	}
+	if err := c.finishApply(); err != nil {
+		return "", err
+	}
 	if current == want {
 		return "", nil
 	}
-	if err := c.set(want); err != nil {
-		return "", err
-	}
 	return "повторно установлен пояс " + cfg.Zone, nil
+}
+
+func (c *zoneController) finishApply() error {
+	if c.pending == nil {
+		return nil
+	}
+	c.pending.Applied = true
+	if err := c.save(*c.pending, true); err != nil {
+		return err
+	}
+	c.pending = nil
+	return nil
 }
 
 func zoneCmd(path string, args ...string) (string, error) {

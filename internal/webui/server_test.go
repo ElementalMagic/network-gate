@@ -556,6 +556,18 @@ func TestStaticAssets(t *testing.T) {
 	expectStatus(t, e.do("GET", "/assets/js", ""), http.StatusNotFound)
 }
 
+func TestTimezoneModeTextDescribesRestore(t *testing.T) {
+	js, err := staticFS.ReadFile("static/js/settings.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range []string{"'off', 'Выключено', 'Восстановить исходный", "'preview', 'Только журнал', 'Восстановить исходный"} {
+		if !strings.Contains(string(js), option) {
+			t.Errorf("missing restore message for %s", option)
+		}
+	}
+}
+
 func TestLoginURL(t *testing.T) {
 	e := newEnv(t)
 	for in, want := range map[string]string{

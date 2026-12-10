@@ -38,13 +38,14 @@ func kernelWake() (unix.Timeval, error) {
 	return *stamp, nil
 }
 
-func run(ctx context.Context, log *slog.Logger, notify func(Event)) {
+func run(ctx context.Context, log *slog.Logger, notify func(Event), available func(error)) {
 	stamp := wakeStamp{read: kernelWake}
 	_, _ = stamp.changed()
-	err := listen(ctx, notify)
+	err := listen(ctx, notify, func() { available(nil) })
 	if ctx.Err() != nil {
 		return
 	}
+	available(err)
 	log.Warn("power: using kernel wake timestamp fallback", "err", err)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()

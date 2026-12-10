@@ -22,7 +22,6 @@ import (
 
 const (
 	watchInterval    = 2 * time.Second  // interface polling
-	wakeRetry        = 5 * time.Second  // fresh checks while recovering from sleep
 	verdictInterval  = time.Minute      // periodic re-verification
 	settleDelay      = 3 * time.Second  // after a network change, before re-probing
 	verdictTimeout   = time.Minute      // one round of interface verdicts
@@ -74,8 +73,10 @@ type verdict struct {
 }
 
 type verdictResult struct {
-	cgen     int
-	verdicts map[vkey]verdict
+	cgen    int
+	key     vkey
+	verdict verdict
+	done    bool
 }
 
 // session is one Run of the backend. Fields below "owned by the run loop"
@@ -103,6 +104,7 @@ type session struct {
 	ruleset       string
 	gateReason    string
 	loaded        bool
+	tablesStale   bool
 	rulesStale    bool                // the last ruleset load failed
 	tables        map[string][]string // table contents as last applied
 	counts        map[string]int
@@ -112,6 +114,7 @@ type session struct {
 	verdictDone   chan verdictResult
 	verdictCancel context.CancelFunc
 	asleep        bool
+	wakePending   bool
 	recovering    bool
 	verdictBusy   bool
 	verdictAgain  bool
@@ -133,7 +136,7 @@ func newSession(b *Backend, h hooks) *session {
 		b: b, eng: b.eng, log: b.log, h: h, base: anchorBase(b.anchor), sink: newDNSSink(),
 		learned: map[string]map[netip.Addr]time.Time{}, cands: map[ifaceKey]string{},
 		verdicts: map[vkey]verdict{}, tables: map[string][]string{}, counts: map[string]int{},
-		created: map[string]bool{}, verdictDone: make(chan verdictResult, 1), resolveDone: make(chan struct{}, 1),
+		created: map[string]bool{}, verdictDone: make(chan verdictResult, 32), resolveDone: make(chan struct{}, 1),
 	}
 }
 
@@ -151,7 +154,10 @@ func (s *session) run(parent context.Context) error {
 	// blocks until the first verdicts arrive (within seconds).
 	s.loadConfig()
 	s.scanInterfaces()
-	if err := s.apply(ctx, true); err != nil {
+	if _, err := s.applyRules(ctx, false); err != nil {
+		return startErr(parent, err)
+	}
+	if err := s.syncTablesNow(ctx, true); err != nil {
 		return startErr(parent, err)
 	}
 	token, err := s.h.pf.Enable(ctx)
@@ -182,11 +188,20 @@ func (s *session) run(parent context.Context) error {
 	defer s.settleTimer.Stop()
 
 	for {
+		for _, r := range s.b.takeRevocations() {
+			switch {
+			case r.kind == revokePower:
+				r.done <- s.onPower(ctx, r.ctx, r.asleep)
+			case r.kind == revokeRoute && !s.asleep:
+				r.done <- s.onPower(ctx, r.ctx, false)
+			default:
+				r.done <- s.revokeRules(r.ctx)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case update := <-s.b.power:
-			update.done <- s.onPower(ctx, update.asleep)
+		case <-s.b.urgent:
 		case <-s.b.zone:
 			s.logErr(s.apply(ctx, false))
 		case <-s.b.reload:
@@ -261,7 +276,7 @@ func (s *session) resolveInterval() time.Duration {
 func (s *session) loadConfig() {
 	cfg := s.eng.Config()
 	s.cfg = cfg
-	s.cgen++
+	s.cancelVerdicts()
 	specs, skipped := selectRules(cfg)
 	s.specs = specs
 	s.apps = appPlan{}
@@ -346,16 +361,27 @@ func (s *session) scanInterfaces() bool {
 // lose their verdicts at once (fail closed); everything is re-probed once
 // the network has settled and the egress cache has noticed the change.
 func (s *session) onWatch(ctx context.Context) {
+	if s.wakePending {
+		ioCtx, finish := s.b.ordinary(ctx)
+		_, err := s.applyRules(ioCtx, true)
+		finish()
+		if err != nil {
+			s.logErr(err)
+			return
+		}
+		s.resume(ctx)
+	}
 	if s.rulesStale || s.eng.TimezoneGateReason(s.cfg.Timezone) != s.gateReason {
 		s.logErr(s.apply(ctx, false))
 	}
-	if s.sink.overflow.Swap(false) {
+	if s.tablesStale || s.sink.overflow.Swap(false) {
 		s.refreshLearned(time.Now())
 		s.logErr(s.syncTables(ctx, false))
 	}
 	if !s.scanInterfaces() {
 		return
 	}
+	s.cancelVerdicts()
 	n := len(s.verdicts)
 	s.pruneVerdicts()
 	s.log.Info("pf: network change detected, re-verifying interfaces", "interfaces", s.candNames())
@@ -381,7 +407,12 @@ func (s *session) onReverify(ctx context.Context) {
 // checkPF re-enables pf if someone disabled it and reports a main ruleset
 // that no longer reaches the anchor; both silently stop enforcement.
 func (s *session) checkPF(ctx context.Context) {
+	ctx, finish := s.b.ordinary(ctx)
+	defer finish()
 	err := s.h.pf.Verify(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if errors.Is(err, errPFDisabled) {
 		s.log.Warn("pf: pf was disabled by another program; enabling it again")
 		token, eerr := s.h.pf.Enable(ctx)
@@ -408,21 +439,48 @@ func (s *session) candNames() []string {
 	return out
 }
 
-func (s *session) onPower(ctx context.Context, asleep bool) error {
-	s.asleep, s.recovering = asleep, !asleep
-	s.cgen++ // discard verdicts calculated before this transition
-	clear(s.verdicts)
-	s.settleTimer.Stop()
+func (s *session) cancelVerdicts() {
+	s.cgen++
 	if s.verdictCancel != nil {
 		s.verdictCancel()
 	}
-	err := s.apply(ctx, false)
-	if !asleep {
-		s.scanInterfaces()
-		s.startVerdicts(ctx)
+	s.verdictBusy, s.verdictAgain, s.verdictCancel = false, false, nil
+}
+
+func (s *session) onPower(ctx, deadline context.Context, asleep bool) error {
+	s.asleep, s.wakePending = true, !asleep
+	s.cancelVerdicts()
+	clear(s.verdicts)
+	s.settleTimer.Stop()
+	err := s.revokeRules(deadline)
+	if err == nil && !asleep {
+		s.resume(ctx)
 	}
-	s.logErr(err)
 	return err
+}
+
+func (s *session) revokeRules(ctx context.Context) error {
+	var lastErr error
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+		_, lastErr = s.applyRules(attempt, true)
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		s.logErr(lastErr)
+		select {
+		case <-ctx.Done():
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+	return errors.Join(lastErr, ctx.Err())
+}
+
+func (s *session) resume(ctx context.Context) {
+	s.wakePending, s.asleep, s.recovering = false, false, true
+	s.scanInterfaces()
+	s.startVerdicts(ctx)
 }
 
 func (s *session) startVerdicts(ctx context.Context) {
@@ -443,7 +501,7 @@ func (s *session) startVerdicts(ctx context.Context) {
 		return
 	}
 	if len(s.cands) == 0 {
-		if s.recovering {
+		if s.recovering && s.cfg.Timezone.GateEnabled() {
 			s.settleTimer.Reset(s.h.settle)
 		}
 		return
@@ -454,63 +512,56 @@ func (s *session) startVerdicts(ctx context.Context) {
 	s.verdictCancel = cancel
 	s.spawn(func() {
 		defer cancel()
-		r := verdictResult{cgen: cgen, verdicts: computeVerdicts(probeCtx, eng, checks, cands, recovering)}
-		select {
-		case s.verdictDone <- r:
-		case <-ctx.Done():
+		send := func(r verdictResult) {
+			r.cgen = cgen
+			select {
+			case s.verdictDone <- r:
+			case <-probeCtx.Done():
+			}
 		}
+		computeVerdicts(probeCtx, eng, checks, cands, recovering, send)
+		send(verdictResult{done: true})
 	})
 }
 
-// computeVerdicts asks the engine about every (check rule, interface,
-// family). The egress prober caches and de-duplicates the probes.
-func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, cands map[ifaceKey]string, recovering bool) map[vkey]verdict {
+// Each rule/interface/family publishes its verdict as soon as its probes
+// complete. Other paths may finish much later.
+func computeVerdicts(ctx context.Context, eng *policy.Engine, specs []ruleSpec, cands map[ifaceKey]string, recovering bool, send func(verdictResult)) {
 	if recovering {
 		ctx = egress.WithFreshProbes(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, verdictTimeout)
 	defer cancel()
-	var mu sync.Mutex
 	var wg sync.WaitGroup
-	out := make(map[vkey]verdict, len(specs)*len(cands))
 	for _, sp := range specs {
 		for k, sig := range cands {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				allow, reason, info := eng.InterfaceVerdict(ctx, sp.rule, k.Name, k.Family, recovering)
-				mu.Lock()
-				out[vkey{sp.id, k}] = verdict{Allow: allow, Reason: reason, Info: info, Sig: sig}
-				mu.Unlock()
-			}()
+			wg.Go(func() {
+				allow, reason, info := eng.InterfaceVerdict(ctx, sp.rule, k.Name, k.Family)
+				send(verdictResult{key: vkey{sp.id, k}, verdict: verdict{Allow: allow, Reason: reason, Info: info, Sig: sig}})
+			})
 		}
 	}
 	wg.Wait()
-	return out
 }
 
 func (s *session) onVerdicts(ctx context.Context, r verdictResult) {
-	s.verdictBusy, s.verdictCancel = false, nil
-	if r.cgen == s.cgen {
-		for k, v := range r.verdicts {
-			if s.cands[k.Iface] == v.Sig { // the interface did not change meanwhile
-				s.verdicts[k] = v
-			}
-		}
-		s.pruneVerdicts()
-		s.logErr(s.apply(ctx, false))
-		if s.recovering {
-			s.recovering = s.needsWakeRetry()
-			if s.recovering {
-				s.settleTimer.Reset(s.h.settle)
-			}
-		}
-	} else {
-		s.verdictAgain = true
+	if r.cgen != s.cgen {
+		return
 	}
+	if !r.done {
+		if s.cands[r.key.Iface] == r.verdict.Sig {
+			s.verdicts[r.key] = r.verdict
+			s.logErr(s.apply(ctx, false))
+		}
+		return
+	}
+	s.verdictBusy, s.verdictCancel = false, nil
+	s.recovering = s.recovering && s.cfg.Timezone.GateEnabled() && s.needsWakeRetry()
 	if s.verdictAgain {
 		s.verdictAgain = false
 		s.startVerdicts(ctx)
+	} else if s.recovering {
+		s.settleTimer.Reset(s.h.settle)
 	}
 }
 
@@ -582,23 +633,44 @@ func (s *session) infos() map[ifaceKey]*egress.Info {
 }
 
 // apply loads the anchor ruleset if it changed and publishes the view used
-// to explain pflog records. After a load, and when forced, every table is
-// replaced: pf keeps the contents of "persist" tables across ruleset loads,
-// but a table must never be left empty by surprise.
+// to explain pflog records. Verdict changes keep the existing persist tables.
+// Configuration changes also replace their contents.
 func (s *session) apply(ctx context.Context, forceTables bool) error {
+	ioCtx, finish := s.b.ordinary(ctx)
+	_, err := s.applyRules(ioCtx, false)
+	finish()
+	if err != nil {
+		s.tablesStale = s.tablesStale || forceTables
+		return err
+	}
+	if forceTables {
+		return s.syncTables(ctx, true)
+	}
+	return nil
+}
+
+func (s *session) applyRules(ctx context.Context, revoke bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	s.gateReason = s.eng.TimezoneGateReason(s.cfg.Timezone)
+	if revoke || s.asleep {
+		if s.gateReason == "" {
+			s.gateReason = "rechecking traffic paths"
+		}
+	}
 	allowed := s.allowed(s.gateReason)
 	text, refs := renderRuleset(s.specs, allowed, s.redirectRules())
 	if s.eng.PauseState().Paused {
 		text = "# netgate: protection paused, nothing is filtered\n"
 	}
-	changed := text != s.ruleset || !s.loaded
+	changed := text != s.ruleset || !s.loaded || s.rulesStale
 	if changed {
 		s.touched = true
 		if err := s.h.pf.LoadRules(ctx, text); err != nil {
 			s.rulesStale = true
 			s.updateStatus()
-			return fmt.Errorf("load pf ruleset: %w", err)
+			return false, fmt.Errorf("load pf ruleset: %w", err)
 		}
 		s.ruleset, s.loaded, s.rulesStale = text, true, false
 	}
@@ -614,16 +686,11 @@ func (s *session) apply(ctx context.Context, forceTables bool) error {
 		}
 	}
 	s.view.Store(&view{specs: s.specs, refs: refs, verdicts: reportedVerdicts, infos: s.infos(), gateReason: s.gateReason})
-	var err error
-	if changed || forceTables {
-		err = s.syncTables(ctx, true)
-	} else {
-		s.updateStatus()
-	}
+	s.updateStatus()
 	if changed {
 		s.logEnforcement(allowed)
 	}
-	return err
+	return changed, nil
 }
 
 func (s *session) logEnforcement(allowed [][2][]string) {
@@ -637,6 +704,14 @@ func (s *session) logEnforcement(allowed [][2][]string) {
 // syncTables brings every table to its desired content: -T replace when
 // forced, new, or when entries must go; -T add when entries only grow.
 func (s *session) syncTables(ctx context.Context, force bool) error {
+	ctx, finish := s.b.ordinary(ctx)
+	defer finish()
+	err := s.syncTablesNow(ctx, force || s.tablesStale)
+	s.tablesStale = err != nil
+	return err
+}
+
+func (s *session) syncTablesNow(ctx context.Context, force bool) error {
 	static := make([][]netip.Prefix, len(s.specs))
 	for i, sp := range s.specs {
 		static[i] = sp.prefixes
@@ -657,6 +732,9 @@ func (s *session) syncTables(ctx context.Context, force bool) error {
 	var errs []error
 	names := map[string]bool{}
 	for _, w := range want {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		name, tc := w.name, w.tc
 		names[name] = true
 		cur, ok := s.tables[name]

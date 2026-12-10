@@ -17,7 +17,8 @@ const (
 )
 
 // Run delivers transitions in order. On macOS the sleep callback finishes
-// before the power notification is acknowledged.
-func Run(ctx context.Context, log *slog.Logger, notify func(Event)) {
-	run(ctx, log, notify)
+// before the power notification is acknowledged. available reports successful
+// registration (nil), then a failure if the listener falls back.
+func Run(ctx context.Context, log *slog.Logger, notify func(Event), available func(error)) {
+	run(ctx, log, notify, available)
 }

@@ -60,10 +60,14 @@ func TestWakeTimestamp(t *testing.T) {
 }
 
 func TestPowerListenerCancellation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := listen(ctx, func(Event) {})
-	if ctx.Err() == nil && !strings.Contains(err.Error(), "cgo disabled") {
-		t.Fatalf("listener stopped before cancellation: %v", err)
+	registered := false
+	err := listen(ctx, func(Event) {}, func() {
+		registered = true
+		cancel()
+	})
+	if !registered && !strings.Contains(err.Error(), "cgo disabled") {
+		t.Fatalf("listener did not confirm registration: %v", err)
 	}
 }

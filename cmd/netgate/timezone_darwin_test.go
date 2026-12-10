@@ -186,3 +186,59 @@ func TestWatchZoneDirSeesLocaltimeReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestTimezoneJournalReassertsAfterRestartWithNoNetwork(t *testing.T) {
+	cfg := config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1", Zone: "Europe/Berlin"}
+	home := clockState{"Europe/Moscow", true}
+	current := home
+	path := filepath.Join(t.TempDir(), "saved")
+	newController := func() *zoneController {
+		return &zoneController{path: path, read: func() (clockState, error) { return current, nil },
+			set: func(s clockState) error { current = s; return nil }}
+	}
+	c := newController()
+	for range 2 {
+		if _, err := c.step(cfg, cfg.ExitIP); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current = home
+	if _, err := newController().step(cfg, ""); err != nil || current != (clockState{Zone: cfg.Zone}) {
+		t.Fatalf("offline restart: clock %+v, error %v", current, err)
+	}
+	cfg.ExitIP = "192.0.2.2"
+	current = home
+	if _, err := newController().step(cfg, ""); err != nil || current != home {
+		t.Fatalf("changed exit config used the saved target: clock %+v, error %v", current, err)
+	}
+}
+
+func TestTimezoneRestoresLegacyJournal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "saved")
+	if err := os.WriteFile(path, []byte(`{"Zone":"Europe/Moscow","Auto":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var restored clockState
+	c := &zoneController{path: path, set: func(s clockState) error { restored = s; return nil }}
+	if _, err := c.step(config.TimezoneConfig{Mode: "off"}, ""); err != nil || restored != (clockState{"Europe/Moscow", true}) {
+		t.Fatalf("legacy journal: state %+v, error %v", restored, err)
+	}
+}
+
+func TestTimezoneJournalFinishesInterruptedApply(t *testing.T) {
+	cfg := config.TimezoneConfig{Mode: "apply", ExitIP: "192.0.2.1", Zone: "Europe/Berlin"}
+	current := clockState{"Europe/Moscow", true}
+	c := &zoneController{path: filepath.Join(t.TempDir(), "saved"), read: func() (clockState, error) { return current, nil },
+		set: func(s clockState) error { current = s; return nil }}
+	pending := timezoneJournal{clockState: current, Target: cfg.Zone, ExitIP: cfg.ExitIP}
+	if err := c.save(pending, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.step(cfg, ""); err != nil || current != (clockState{Zone: cfg.Zone}) {
+		t.Fatalf("interrupted apply: clock %+v, error %v", current, err)
+	}
+	if saved, _, err := c.base(); err != nil || !saved.Applied {
+		t.Fatalf("interrupted apply was not marked complete: %+v, error %v", saved, err)
+	}
+}

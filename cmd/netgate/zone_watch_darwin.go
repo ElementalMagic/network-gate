@@ -4,17 +4,38 @@ import (
 	"context"
 	"errors"
 
+	"netgate/internal/checkconn"
+	"netgate/internal/egress"
+
 	"golang.org/x/sys/unix"
 )
 
 func (a *app) setupZoneGate() {
-	a.zoneGate = &zoneGate{read: readSystemZone, power: &a.powerState}
+	a.zoneGate = &zoneGate{read: readSystemZone, power: &a.powerState, lookup: func() routePath {
+		iface, local, _ := egress.RouteFor(defaultRouteProbes[0])
+		return routePath{iface, local}
+	}}
 	a.engine.TimezoneGate = a.zoneGate.reason
+	a.checks = &checkconn.Registry{Reason: func() string {
+		return a.zoneGate.reason(a.engine.Config().Timezone)
+	}}
 	a.systemZoneChanged = make(chan struct{}, 1)
 }
 
 func (a *app) watchSystemZone(ctx context.Context) {
 	err := watchZoneDir(ctx, "/etc", func() {
+		cfg := a.engine.Config().Timezone
+		if !cfg.GateEnabled() {
+			return
+		}
+		if zone, err := a.zoneGate.read(); err == nil && zone == cfg.Zone {
+			return
+		}
+		a.zoneGate.repairing.Store(true)
+		a.checks.Revoke()
+		if a.zoneGateChanged != nil {
+			a.zoneGateChanged()
+		}
 		select {
 		case a.systemZoneChanged <- struct{}{}:
 		default:

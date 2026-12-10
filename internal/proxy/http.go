@@ -65,14 +65,14 @@ func (h *session) serveConnect(req *http.Request) {
 		h.respond(req, http.StatusForbidden, reason, "netgate: blocked: "+reason+"\n", true)
 		return
 	}
-	up, err := h.dial(d.Targets, port)
+	up, closeUp, err := h.dial(d, port)
 	if err != nil {
 		h.log.Debug("proxy: dial failed", "host", host, "port", port, "err", err)
 		reason := dialReason(err)
 		h.respond(req, http.StatusBadGateway, reason, "netgate: "+reason+"\n", true)
 		return
 	}
-	defer closeOnCancel(h.ctx, up)()
+	defer closeUp()
 	if _, err := io.WriteString(h.conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		h.log.Debug("proxy: write CONNECT reply", "err", err)
 		return
@@ -111,21 +111,20 @@ func (h *session) serveForward(req *http.Request) bool {
 		reason := blockReason(d.Reason)
 		return h.respond(req, http.StatusForbidden, reason, "netgate: blocked: "+reason+"\n", !reusable) == nil && reusable
 	}
-	up, err := h.dial(d.Targets, port)
+	up, closeUp, err := h.dial(d, port)
 	if err != nil {
 		h.log.Debug("proxy: dial failed", "host", host, "port", port, "err", err)
 		reason := dialReason(err)
 		return h.respond(req, http.StatusBadGateway, reason, "netgate: "+reason+"\n", !reusable) == nil && reusable
 	}
+	defer closeUp()
 	return h.roundTrip(req, up)
 }
 
 // roundTrip sends req to up in origin-form and copies the response back to the
 // client, switching to a raw relay if the request upgrades the protocol. It
-// always closes up and reports whether the client connection can be reused.
+// reports whether the client connection can be reused.
 func (h *session) roundTrip(req *http.Request, up net.Conn) bool {
-	defer closeOnCancel(h.ctx, up)()
-
 	clientClose := req.Close
 	upgrade := upgradeType(req.Header)
 	removeHopHeaders(req.Header)

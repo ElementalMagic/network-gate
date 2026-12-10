@@ -32,6 +32,7 @@ int netgate_power_listen(uintptr_t handle, CFRunLoopRef loop) {
     if (result == kIOReturnSuccess) {
         result = IOPMConnectionScheduleWithRunLoop(conn, loop, kCFRunLoopDefaultMode);
         if (result == kIOReturnSuccess) {
+            netgatePowerRegistered(handle);
             CFRunLoopRun();
             IOPMConnectionUnscheduleFromRunLoop(conn, loop, kCFRunLoopDefaultMode);
         }

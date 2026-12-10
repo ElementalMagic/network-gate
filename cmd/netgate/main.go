@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"netgate/internal/checkconn"
 	"netgate/internal/config"
 	"netgate/internal/egress"
 	"netgate/internal/eventlog"
@@ -109,13 +110,17 @@ type app struct {
 	events *eventlog.Writer
 	engine *policy.Engine
 
-	powerState         atomic.Pointer[power.Event]
-	powerChanged       chan struct{}
-	powerFirewall      func(context.Context, bool) error
-	routeConfigChanged chan struct{}
-	systemZoneChanged  chan struct{}
-	zoneGate           *zoneGate
-	zoneGateChanged    func()
+	powerState          atomic.Pointer[power.Event]
+	powerChanged        chan struct{}
+	powerFirewall       func(context.Context, bool) error
+	routeConfigChanged  chan struct{}
+	defaultRouteChanged chan struct{}
+	systemZoneChanged   chan struct{}
+	zoneGate            *zoneGate
+	zoneGateChanged     func()
+	closeZoneFirewall   func(context.Context) error
+	routeFirewall       func(context.Context) error
+	checks              *checkconn.Registry
 }
 
 // openServiceLog appends to path, starting over once it exceeds 20 MB.
