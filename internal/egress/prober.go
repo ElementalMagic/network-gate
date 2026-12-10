@@ -46,6 +46,15 @@ var defaultProviders = []string{
 	"https://api64.ipify.org?format=json",
 }
 
+// ProbeProviders returns the configured IP echo URLs, or the built-in
+// defaults when none are configured.
+func ProbeProviders(configured []string) []string {
+	if len(configured) == 0 {
+		return slices.Clone(defaultProviders)
+	}
+	return slices.Clone(configured)
+}
+
 // defaultGeoServices are asked where the caller is when the echo service and
 // the offline database do not confirm the country of the Cloudflare
 // datacenter that answered (see PreferLocation). Each returns the caller's
@@ -137,10 +146,7 @@ func New(cfg Config, db geo.CountryDB) *Prober {
 	if cfg.WatchInterval <= 0 {
 		cfg.WatchInterval = defaultWatchInterval
 	}
-	if len(cfg.Providers) == 0 {
-		cfg.Providers = defaultProviders
-	}
-	cfg.Providers = slices.Clone(cfg.Providers)
+	cfg.Providers = ProbeProviders(cfg.Providers)
 	if cfg.GeoServices == nil {
 		cfg.GeoServices = defaultGeoServices
 	}

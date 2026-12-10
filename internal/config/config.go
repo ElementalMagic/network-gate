@@ -8,15 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"netgate/internal/egress"
 	"netgate/internal/rules"
 )
 
@@ -266,7 +270,10 @@ func (c *Config) Finalize(path string) error {
 	if err := c.Timezone.validate(); err != nil {
 		return err
 	}
-	return c.validate()
+	if err := c.validate(); err != nil {
+		return err
+	}
+	return c.validateProbeProviders()
 }
 
 // Save atomically writes the config as YAML to c.Path.
@@ -420,6 +427,40 @@ func (c *Config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// validateProbeProviders catches a closed pf gate blocking its own probes.
+func (c *Config) validateProbeProviders() error {
+	if runtime.GOOS != "darwin" || !c.Firewall.Enabled || !c.Timezone.GateEnabled() {
+		return nil
+	}
+	var covered []string
+	var endpoints int
+	for _, raw := range egress.ProbeProviders(c.Egress.Providers) {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			continue
+		}
+		endpoints++
+		host := u.Hostname()
+		// pf assigns a domain or literal IP to the first matching address rule.
+		for _, rule := range c.Rules {
+			if len(rule.Apps) == 0 && rule.Matcher.MatchHost(host) {
+				if rule.Action == ActionCheck {
+					covered = append(covered, host)
+				}
+				break
+			}
+		}
+	}
+	if len(covered) == 0 {
+		return nil
+	}
+	if len(covered) == endpoints {
+		return fmt.Errorf("egress.providers: all IP probe endpoints match check rules and would be blocked by the timezone gate (%s)", strings.Join(covered, ", "))
+	}
+	slog.Warn("egress.providers: IP probe endpoints match check rules and may be blocked by the timezone gate", "hosts", covered)
+	return nil
 }
 
 // Resolve makes p absolute relative to the config file's directory.
