@@ -63,6 +63,16 @@ func (g *zoneGate) snapshot() *routePath {
 	return g.path
 }
 
+// pathIface names the interface of the last observed IPv4 probe path.
+func (g *zoneGate) pathIface() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.path == nil {
+		return ""
+	}
+	return g.path.iface
+}
+
 func (g *zoneGate) invalidatePath() {
 	g.mu.Lock()
 	defer g.mu.Unlock()

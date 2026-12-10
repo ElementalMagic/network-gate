@@ -23,10 +23,23 @@ func (a *app) watchRouteChanges(ctx context.Context) {
 }
 
 func (a *app) onRouteChanges(ctx context.Context, changes routeChanges, iface *net.Interface) {
-	if changes == 0 {
+	if changes&^routeScoped == 0 {
 		return
 	}
 	cfg := a.engine.Config().Timezone
+	if changes&routeScoped != 0 {
+		changes &^= routeScoped
+		// An interface-scoped default only steers sockets bound to that
+		// interface (netgate's own probes among them). It moves the shared
+		// IPv4 path only when that interface carries it; otherwise revoke
+		// just that interface's verdicts and sockets.
+		if iface != nil && !(changes&routeIPv4 != 0 && a.zoneGate != nil && a.zoneGate.pathIface() == iface.Name) {
+			if cfg.GateEnabled() {
+				a.revokeInterface(ctx, changes, iface)
+			}
+			return
+		}
+	}
 	ipv4Changed := changes&routeIPv4 != 0 && (cfg.Mode == "apply" || cfg.Mode == "preview")
 	if !ipv4Changed && !cfg.GateEnabled() {
 		return
@@ -64,6 +77,42 @@ func (a *app) onRouteChanges(ctx context.Context, changes routeChanges, iface *n
 		default:
 		}
 	}
+}
+
+func (a *app) revokeInterface(ctx context.Context, changes routeChanges, iface *net.Interface) {
+	locals := interfaceAddresses(iface, changes)
+	if len(locals) > 0 {
+		a.checks.RevokePath(func(ip netip.Addr) bool { return slices.Contains(locals, ip) })
+	}
+	family := 0
+	switch changes {
+	case routeIPv4:
+		family = 4
+	case routeIPv6:
+		family = 6
+	}
+	a.refreshFirewallRoute(ctx, iface.Name, family)
+}
+
+// interfaceAddresses lists the interface's local addresses of the changed families.
+func interfaceAddresses(iface *net.Interface, changes routeChanges) []netip.Addr {
+	addrs, _ := iface.Addrs()
+	var ips []netip.Addr
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() && changes&routeIPv4 != 0 || ip.Is6() && changes&routeIPv6 != 0 {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
 }
 
 func interfaceIPv6Addresses(iface *net.Interface) []netip.Addr {
@@ -114,14 +163,19 @@ func watchRoutes(ctx context.Context, ready func(), changed func(int, routeChang
 			return err
 		}
 		byInterface := map[int]routeChanges{}
+		unscoped := map[int]bool{}
 		for _, message := range messages {
 			if rt, ok := message.(*route.RouteMessage); ok {
 				if changes := defaultRouteChange(rt); changes != 0 {
-					byInterface[rt.Index] |= changes
+					byInterface[rt.Index] |= changes &^ routeScoped
+					unscoped[rt.Index] = unscoped[rt.Index] || changes&routeScoped == 0
 				}
 			}
 		}
 		for index, changes := range byInterface {
+			if !unscoped[index] {
+				changes |= routeScoped
+			}
 			changed(index, changes)
 		}
 	}
@@ -133,6 +187,8 @@ type routeChanges uint8
 const (
 	routeIPv4 routeChanges = 1 << iota
 	routeIPv6
+	// routeScoped marks changes that come only from interface-scoped routes.
+	routeScoped
 )
 
 func defaultRouteChange(rt *route.RouteMessage) routeChanges {
@@ -141,9 +197,17 @@ func defaultRouteChange(rt *route.RouteMessage) routeChanges {
 	default:
 		return 0
 	}
-	if rt.Err != nil || rt.Flags&(unix.RTF_WASCLONED|unix.RTF_IFSCOPE) != 0 || len(rt.Addrs) <= unix.RTAX_DST {
+	if rt.Err != nil || rt.Flags&unix.RTF_WASCLONED != 0 || len(rt.Addrs) <= unix.RTAX_DST {
 		return 0
 	}
+	changes := routeChangeFor(rt)
+	if changes != 0 && rt.Flags&unix.RTF_IFSCOPE != 0 {
+		changes |= routeScoped
+	}
+	return changes
+}
+
+func routeChangeFor(rt *route.RouteMessage) routeChanges {
 	var mask route.Addr
 	if len(rt.Addrs) > unix.RTAX_NETMASK {
 		mask = rt.Addrs[unix.RTAX_NETMASK]

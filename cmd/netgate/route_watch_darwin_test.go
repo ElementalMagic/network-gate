@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -87,15 +88,81 @@ func TestRouteSecondHalfChangeRevokesFirewallAndIPv4Confirmation(t *testing.T) {
 	}
 }
 
-func TestRouteIgnoresScopedDefaultOnSecondaryInterface(t *testing.T) {
-	msg := &route.RouteMessage{
-		Type: unix.RTM_CHANGE, Flags: unix.RTF_IFSCOPE, Index: 44,
-		Addrs: make([]route.Addr, unix.RTAX_MAX),
+func TestRouteScopedDefaultRevokesOnlyItsInterface(t *testing.T) {
+	scoped := func(dst, mask route.Addr) *route.RouteMessage {
+		msg := &route.RouteMessage{Type: unix.RTM_CHANGE, Flags: unix.RTF_IFSCOPE, Addrs: make([]route.Addr, unix.RTAX_MAX)}
+		msg.Addrs[unix.RTAX_DST], msg.Addrs[unix.RTAX_NETMASK] = dst, mask
+		return msg
 	}
-	msg.Addrs[unix.RTAX_DST] = &route.Inet6Addr{}
-	msg.Addrs[unix.RTAX_NETMASK] = &route.Inet6Addr{}
-	if changes := defaultRouteChange(msg); changes != 0 {
-		t.Fatalf("interface-scoped IPv6 default on secondary utun would revoke paths: %v", changes)
+	v6 := scoped(&route.Inet6Addr{}, &route.Inet6Addr{})
+	if got := defaultRouteChange(v6); got != routeIPv6|routeScoped {
+		t.Fatalf("scoped IPv6 default: got %d, want IPv6|scoped", got)
+	}
+	v4 := scoped(&route.Inet4Addr{}, &route.Inet4Addr{})
+	lo, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Skip("no lo0:", err)
+	}
+
+	for _, tc := range []struct {
+		name, pathIface string
+		msg             *route.RouteMessage
+		family          int
+		wantConfirmed   bool
+	}{
+		{"IPv6 on a secondary interface", "utun0", v6, 6, true},
+		{"IPv4 on a secondary interface", "utun0", v4, 4, true},
+		{"IPv4 on the verified path", "lo0", v4, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Timezone: config.TimezoneConfig{
+				Mode: "apply", Gate: true, ExitIP: "192.0.2.1", Zone: "Europe/Berlin",
+			}}
+			prober := egress.New(egress.Config{}, nil)
+			a := app{
+				prober: prober, engine: policy.New(cfg, prober, nil, nil, nil),
+				checks: &checkconn.Registry{}, defaultRouteChanged: make(chan struct{}, 1),
+			}
+			a.zoneGate = &zoneGate{
+				power:  &a.powerState,
+				lookup: func() routePath { return routePath{iface: tc.pathIface, local: netip.MustParseAddr("198.51.100.1")} },
+				read:   func() (string, error) { return cfg.Timezone.Zone, nil },
+			}
+			a.zoneGate.powerAvailable(nil)
+			a.zoneGate.observe(cfg.Timezone, nil, a.zoneGate.snapshot(), netip.MustParseAddr(cfg.Timezone.ExitIP))
+			var gotIface string
+			gotFamily, calls := -1, 0
+			a.routeFirewall = func(_ context.Context, iface string, family int) error {
+				calls++
+				gotIface, gotFamily = iface, family
+				return nil
+			}
+
+			// The kernel tags every notification from watchRoutes with the interface index.
+			changes := defaultRouteChange(tc.msg)
+			a.onRouteChanges(context.Background(), changes, lo)
+
+			confirmed := a.zoneGate.reason(cfg.Timezone) == ""
+			if confirmed != tc.wantConfirmed {
+				t.Fatalf("zone confirmation kept = %v, want %v", confirmed, tc.wantConfirmed)
+			}
+			if calls != 1 {
+				t.Fatalf("pf revocations = %d, want 1", calls)
+			}
+			if tc.wantConfirmed && (gotIface != "lo0" || gotFamily != tc.family) {
+				t.Fatalf("pf revocation for %q/%d, want lo0/%d", gotIface, gotFamily, tc.family)
+			}
+			select {
+			case <-a.defaultRouteChanged:
+				if tc.wantConfirmed {
+					t.Fatal("a secondary interface must not request a default route probe")
+				}
+			default:
+				if !tc.wantConfirmed {
+					t.Fatal("a change on the verified path must request a fresh probe")
+				}
+			}
+		})
 	}
 }
 
