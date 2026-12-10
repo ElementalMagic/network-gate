@@ -2,12 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 
+	"netgate/internal/checkconn"
 	"netgate/internal/config"
 	"netgate/internal/egress"
 	"netgate/internal/policy"
@@ -77,5 +84,101 @@ func TestRouteSecondHalfChangeRevokesFirewallAndIPv4Confirmation(t *testing.T) {
 	case <-a.defaultRouteChanged:
 	default:
 		t.Fatal("IPv4 change did not request a fresh default route probe")
+	}
+}
+
+func TestTimezoneWatcherLossRequiresResubscriptionAndFreshVerification(t *testing.T) {
+	for _, watcher := range []string{"route", "zone"} {
+		for _, gate := range []bool{true, false} {
+			name := watcher + "/gate-on"
+			if !gate {
+				name = watcher + "/gate-off"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					cfg := &config.Config{Timezone: config.TimezoneConfig{
+						Mode: "apply", Gate: gate, ExitIP: "192.0.2.1", Zone: "Europe/Berlin",
+					}}
+					prober := egress.New(egress.Config{}, nil)
+					a := app{
+						log: slog.New(slog.NewTextHandler(io.Discard, nil)), checks: &checkconn.Registry{},
+						prober: prober, engine: policy.New(cfg, prober, nil, nil, nil), powerChanged: make(chan struct{}, 1),
+					}
+					a.zoneGate = &zoneGate{
+						power: &a.powerState,
+						lookup: func() routePath {
+							return routePath{iface: "utun0", local: netip.MustParseAddr("198.51.100.1")}
+						},
+						read: func() (string, error) { return cfg.Timezone.Zone, nil },
+					}
+					a.zoneGate.powerAvailable(nil)
+					confirm := func() {
+						a.zoneGate.observe(cfg.Timezone, nil, a.zoneGate.snapshot(), netip.MustParseAddr(cfg.Timezone.ExitIP))
+					}
+					confirm()
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					leaseCtx, lease, err := a.checks.Begin(ctx, a.checks.Epoch(), io.NopCloser(nil))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lease.Release()
+					lost := map[string]*atomic.Bool{
+						"route": &a.zoneGate.routeWatchLost,
+						"zone":  &a.zoneGate.zoneWatchLost,
+					}[watcher]
+					revoked := 0
+					a.routeFirewall = func(context.Context) error {
+						revoked++
+						return nil
+					}
+					start := time.Now()
+					attempts := 0
+					a.watchTimezoneChanges(ctx, watcher, lost, func(ready func()) error {
+						attempts++
+						switch attempts {
+						case 1:
+							ready()
+							return errors.New("watcher read failed")
+						case 2:
+							if !lost.Load() || (leaseCtx.Err() != nil) != gate {
+								t.Fatalf("during outage: lost = %v, lease canceled = %v", lost.Load(), leaseCtx.Err() != nil)
+							}
+							if gate && (revoked != 1 || a.zoneGate.route.Load() != nil) {
+								t.Fatal("watcher loss retained the old firewall verdicts or route confirmation")
+							}
+							confirm()
+							if open := a.zoneGate.reason(cfg.Timezone) == ""; open == gate {
+								t.Fatalf("gate open during outage = %t", open)
+							}
+							return errors.New("resubscription failed")
+						case 3:
+							if elapsed := time.Since(start); elapsed != 6*time.Second {
+								t.Fatalf("retry backoff = %v, want 2s then 4s", elapsed)
+							}
+							ready()
+							if lost.Load() {
+								t.Fatal("watcher still marked unavailable after resubscription")
+							}
+							if gate && (revoked != 2 || a.zoneGate.reason(cfg.Timezone) != waitingForVPN || len(a.powerChanged) != 1) {
+								t.Fatal("resubscription did not require fresh firewall and timezone checks")
+							}
+							confirm()
+							if a.zoneGate.reason(cfg.Timezone) != "" {
+								t.Fatal("gate still closed after fresh verification")
+							}
+							cancel()
+							return ctx.Err()
+						default:
+							t.Fatal("unexpected subscription attempt")
+							return nil
+						}
+					})
+					if attempts != 3 || (!gate && (revoked != 0 || len(a.powerChanged) != 0)) {
+						t.Fatalf("attempts = %d, revocations = %d, probes = %d", attempts, revoked, len(a.powerChanged))
+					}
+				})
+			})
+		}
 	}
 }

@@ -12,10 +12,9 @@ import (
 )
 
 func (a *app) watchRouteChanges(ctx context.Context) {
-	err := watchRoutes(ctx, func(changes routeChanges) { a.onRouteChanges(ctx, changes) })
-	if err != nil && ctx.Err() == nil {
-		a.log.Warn("timezone: cannot watch route notifications; using route snapshots", "err", err)
-	}
+	a.watchTimezoneChanges(ctx, "route", &a.zoneGate.routeWatchLost, func(ready func()) error {
+		return watchRoutes(ctx, ready, func(changes routeChanges) { a.onRouteChanges(ctx, changes) })
+	})
 }
 
 func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
@@ -42,7 +41,7 @@ func (a *app) onRouteChanges(ctx context.Context, changes routeChanges) {
 
 // Use routing notifications to catch a route that changes and changes back
 // between lookups, including a next-hop change with the same interface.
-func watchRoutes(ctx context.Context, changed func(routeChanges)) error {
+func watchRoutes(ctx context.Context, ready func(), changed func(routeChanges)) error {
 	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 	if err != nil {
 		return err
@@ -60,6 +59,7 @@ func watchRoutes(ctx context.Context, changed func(routeChanges)) error {
 	stop := context.AfterFunc(ctx, func() { f.Close() })
 	defer stop()
 
+	ready()
 	buf := make([]byte, 8192)
 	for ctx.Err() == nil {
 		n, err := f.Read(buf)
@@ -68,7 +68,7 @@ func watchRoutes(ctx context.Context, changed func(routeChanges)) error {
 		}
 		messages, err := route.ParseRIB(route.RIBTypeRoute, buf[:n])
 		if err != nil {
-			continue
+			return err
 		}
 		var changes routeChanges
 		for _, message := range messages {

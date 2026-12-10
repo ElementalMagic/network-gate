@@ -149,7 +149,7 @@ func TestWatchZoneDirSeesLocaltimeReplacement(t *testing.T) {
 	done := make(chan error, 1)
 	changes := make(chan struct{}, 1)
 	go func() {
-		done <- watchZoneDir(ctx, dir, func() {
+		done <- watchZoneDir(ctx, dir, func() {}, func() {
 			select {
 			case changes <- struct{}{}:
 			default:

@@ -37,6 +37,9 @@ type zoneGate struct {
 	repairing   atomic.Bool
 	route       atomic.Pointer[verifiedRoute]
 
+	routeWatchLost atomic.Bool
+	zoneWatchLost  atomic.Bool
+
 	mu   sync.Mutex
 	path *routePath
 }
@@ -92,6 +95,12 @@ func (g *zoneGate) reason(cfg config.TimezoneConfig) string {
 	}
 	if *status != "" {
 		return *status
+	}
+	if g.routeWatchLost.Load() {
+		return "waiting for macOS route notifications"
+	}
+	if g.zoneWatchLost.Load() {
+		return "waiting for macOS timezone notifications"
 	}
 	epoch := g.power.Load()
 	if epoch != nil && *epoch == power.Sleep {
